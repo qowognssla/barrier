@@ -1,0 +1,1 @@
+Restored building on modern toolchains: the project now configures with CMake 4.x (minimum version raised to 3.16), compiles cleanly with GCC 15 and OpenSSL 3.x, and the Qt GUI builds against Qt 6 (falling back to Qt 5 where Qt 6 is unavailable). This unblocks building on Ubuntu 26.04 LTS.

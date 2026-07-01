@@ -1,3 +1,35 @@
+# Barrier — Ubuntu 26.04 / Wayland + Windows 11 fork
+
+This is a fork of [debauchee/barrier](https://github.com/debauchee/barrier) brought
+back to life on modern systems, with the specific goal of running an **Ubuntu 26.04
+LTS** machine as the server and a **Windows 11** machine as the client.
+
+### What's new in this fork
+
+- **Builds on modern toolchains** — CMake 4.x, GCC 15, OpenSSL 3.x, and **Qt 6**
+  (Qt 5 still works). The upstream sources no longer build on current distros; these
+  do.
+- **Native Wayland support** via the desktop portals (libei + libportal) — no X11
+  required:
+  - **Client** (being controlled) injects input through the RemoteDesktop portal;
+    the one-time "allow remote control" approval is remembered with a restore token.
+  - **Server** (sharing this keyboard/mouse) captures input through the InputCapture
+    portal + pointer barriers.
+  - Modifier combinations (Ctrl+C / Ctrl+V, etc.) are forwarded correctly.
+  - Two-way **text clipboard sync** through the Wayland clipboard bridge.
+  - Selected automatically under Wayland; `BARRIER_DISABLE_WAYLAND=1` forces X11.
+- **Modernized Windows build scripts** — Visual Studio 2022, Qt 6, `windeployqt`,
+  Inno Setup 6.
+
+Setup guides: **[doc/ubuntu-26.04-and-windows-11.md](doc/ubuntu-26.04-and-windows-11.md)**
+(Ubuntu server + Windows client) and **[doc/windows-build.md](doc/windows-build.md)**
+(building on Windows).
+
+> The Wayland server/capture backend is newer and less battle-tested than the X11
+> path; if screen switching misbehaves, use an "Ubuntu on Xorg" session.
+
+---
+
 # Barrier
 
 Eliminate the barrier between your machines.
@@ -60,6 +92,28 @@ You should see `Barrier is running` on both server and clients.
 You should now be able to move the mouse between all the screens as if they were the same machine.
 
 Note that if the keyboard's Scroll Lock is active then this will prevent the mouse from switching screens.
+
+> **On Ubuntu 26.04 (and other Wayland-default distros):** Barrier captures input
+> through X11, so the Linux machine must be running an **Xorg** session, not
+> Wayland. Pick *"Ubuntu on Xorg"* from the gear menu on the login screen. See
+> [doc/ubuntu-26.04-and-windows-11.md](doc/ubuntu-26.04-and-windows-11.md) for a
+> full Ubuntu 26.04 + Windows 11 build-and-run walkthrough.
+
+### Building from source
+
+Barrier builds with CMake against Qt 6 (or Qt 5) on current toolchains:
+
+```sh
+git submodule update --init --recursive
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j"$(nproc)"
+```
+
+Distro-specific dependency lists and a step-by-step guide for the common
+Ubuntu 26.04 server + Windows 11 client setup are in
+[doc/ubuntu-26.04-and-windows-11.md](doc/ubuntu-26.04-and-windows-11.md).
+To build on Windows (VS 2022 + Qt 6) and produce the installer with the bundled
+`.bat` scripts, see [doc/windows-build.md](doc/windows-build.md).
 
 ### Contact & support
 

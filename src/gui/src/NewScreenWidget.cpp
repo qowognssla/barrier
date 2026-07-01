@@ -40,7 +40,12 @@ void NewScreenWidget::mousePressEvent(QMouseEvent* event)
 
     QDrag* pDrag = new QDrag(this);
     pDrag->setMimeData(pMimeData);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+    // Qt6: QLabel::pixmap() returns a QPixmap by value (was a const QPixmap* in Qt5).
+    pDrag->setPixmap(pixmap());
+#else
     pDrag->setPixmap(*pixmap());
+#endif
     pDrag->setHotSpot(event->pos());
 
     pDrag->exec(Qt::CopyAction, Qt::CopyAction);

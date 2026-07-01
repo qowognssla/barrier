@@ -22,6 +22,7 @@
 
 #if defined(Q_OS_LINUX)
 #include <QProcess>
+#include <QRegularExpression>
 #endif
 
 #if defined(Q_OS_WIN)
@@ -102,9 +103,10 @@ QString getOSInformation()
         CommandProcess cp("/bin/cat", arguments);
         QString output = cp.run();
 
-        QRegExp resultRegex(".*PRETTY_NAME=\"([^\"]+)\".*");
-        if (resultRegex.exactMatch(output)) {
-            result = resultRegex.cap(1);
+        QRegularExpression resultRegex("PRETTY_NAME=\"([^\"]+)\"");
+        auto match = resultRegex.match(output);
+        if (match.hasMatch()) {
+            result = match.captured(1);
         }
     } catch (...) {
     }

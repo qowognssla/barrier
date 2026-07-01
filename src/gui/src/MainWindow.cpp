@@ -45,7 +45,7 @@
 #include <QMessageBox>
 #include <QFileDialog>
 #include <QDesktopServices>
-#include <QDesktopWidget>
+#include <QRegularExpression>
 
 #if defined(Q_OS_MAC)
 #include <ApplicationServices/ApplicationServices.h>
@@ -352,7 +352,7 @@ void MainWindow::logOutput()
     if (m_pBarrier)
     {
         QString text(m_pBarrier->readAllStandardOutput());
-        for (QString line : text.split(QRegExp("\r|\n|\r\n"))) {
+        for (QString line : text.split(QRegularExpression("\r|\n|\r\n"))) {
             if (!line.isEmpty())
             {
                 appendLogRaw(line);
@@ -389,7 +389,7 @@ void MainWindow::appendLogError(const QString& text)
 
 void MainWindow::appendLogRaw(const QString& text)
 {
-    for (QString line : text.split(QRegExp("\r|\n|\r\n"))) {
+    for (QString line : text.split(QRegularExpression("\r|\n|\r\n"))) {
         if (!line.isEmpty()) {
             m_pLogWindow->appendRaw(line);
             updateFromLogLine(line);
@@ -428,19 +428,21 @@ void MainWindow::checkConnected(const QString& line)
 
 void MainWindow::checkFingerprint(const QString& line)
 {
-    QRegExp fingerprintRegex(".*peer fingerprint \\(SHA1\\): ([A-F0-9:]+) \\(SHA256\\): ([A-F0-9:]+)");
-    if (!fingerprintRegex.exactMatch(line)) {
+    QRegularExpression fingerprintRegex(QRegularExpression::anchoredPattern(
+        ".*peer fingerprint \\(SHA1\\): ([A-F0-9:]+) \\(SHA256\\): ([A-F0-9:]+)"));
+    auto match = fingerprintRegex.match(line);
+    if (!match.hasMatch()) {
         return;
     }
 
     barrier::FingerprintData fingerprint_sha1 = {
         barrier::fingerprint_type_to_string(barrier::FingerprintType::SHA1),
-        barrier::string::from_hex(fingerprintRegex.cap(1).toStdString())
+        barrier::string::from_hex(match.captured(1).toStdString())
     };
 
     barrier::FingerprintData fingerprint_sha256 = {
         barrier::fingerprint_type_to_string(barrier::FingerprintType::SHA256),
-        barrier::string::from_hex(fingerprintRegex.cap(2).toStdString())
+        barrier::string::from_hex(match.captured(2).toStdString())
     };
 
     bool is_client = barrier_type() == BarrierType::Client;
@@ -1317,7 +1319,7 @@ void MainWindow::promptAutoConfig()
     m_AppConfig->setAutoConfigPrompted(true);
 }
 
-void MainWindow::on_m_pComboServerList_currentIndexChanged(QString )
+void MainWindow::on_m_pComboServerList_currentIndexChanged(int )
 {
     if (m_pComboServerList->count() != 0) {
         restartBarrier();

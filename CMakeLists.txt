@@ -15,7 +15,7 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-cmake_minimum_required (VERSION 3.4)
+cmake_minimum_required (VERSION 3.16)
 project (barrier C CXX)
 
 option (BARRIER_BUILD_GUI "Build the GUI" ON)
@@ -256,6 +256,21 @@ if (UNIX)
             list (APPEND libs Xi)
         endif()
 
+        # Optional native Wayland support via libei + the desktop portals.
+        # Provides the libei-based screen used when running under Wayland.
+        option (BARRIER_BUILD_WAYLAND "Build the Wayland (libei) backend" ON)
+        if (BARRIER_BUILD_WAYLAND AND ${PKG_CONFIG_FOUND})
+            pkg_check_modules (LIBEI libportal>=0.7 glib-2.0 gio-2.0 xkbcommon libei-1.0>=1.3)
+            if (LIBEI_FOUND)
+                set (BARRIER_HAVE_LIBEI TRUE)
+                add_definitions (-DBARRIER_HAVE_LIBEI=1)
+                include_directories (${LIBEI_INCLUDE_DIRS})
+                message (STATUS "Wayland (libei) backend: enabled")
+            else()
+                message (STATUS "Wayland (libei) backend: disabled (need libei-1.0, liboeffis-1.0, xkbcommon)")
+            endif()
+        endif()
+
     endif()
 
     # For config.h, set some static values; it may be a good idea to make
@@ -308,18 +323,36 @@ include_directories("${CMAKE_SOURCE_DIR}/ext/gulrak-filesystem/include")
 # OpenSSL
 #
 if (${CMAKE_SYSTEM_NAME} MATCHES "Windows")
-    set (OPENSSL_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/ext/openssl/windows)
-    if (CMAKE_SIZEOF_VOID_P EQUAL 8)
-        set (OPENSSL_ROOT "${OPENSSL_ROOT}/x64")
+    # Prefer a proper OpenSSL installation (e.g. OpenSSL 3.x installed via the
+    # "Win64 OpenSSL" installer or vcpkg). Point CMake at it with
+    # -DOPENSSL_ROOT_DIR=C:/path/to/openssl if it isn't auto-detected.
+    find_package (OpenSSL)
+    if (OPENSSL_FOUND)
+        include_directories (BEFORE SYSTEM ${OPENSSL_INCLUDE_DIR})
+        set (OPENSSL_LIBS ${OPENSSL_LIBRARIES})
+        message (STATUS "Using OpenSSL ${OPENSSL_VERSION} from ${OPENSSL_INCLUDE_DIR}")
     else()
-        set (OPENSSL_ROOT "${OPENSSL_ROOT}/x86")
+        # Fall back to a bundled copy under ext/openssl/windows (supports both
+        # the modern libssl/libcrypto and the legacy libeay32/ssleay32 names).
+        set (OPENSSL_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/ext/openssl/windows)
+        if (CMAKE_SIZEOF_VOID_P EQUAL 8)
+            set (OPENSSL_ROOT "${OPENSSL_ROOT}/x64")
+        else()
+            set (OPENSSL_ROOT "${OPENSSL_ROOT}/x86")
+        endif()
+        include_directories (BEFORE SYSTEM ${OPENSSL_ROOT}/include)
+        if (EXISTS "${OPENSSL_ROOT}/lib/libssl.lib")
+            set (OPENSSL_LIBS
+                ${OPENSSL_ROOT}/lib/libssl.lib
+                ${OPENSSL_ROOT}/lib/libcrypto.lib
+            )
+        else()
+            set (OPENSSL_LIBS
+                ${OPENSSL_ROOT}/lib/libeay32.lib
+                ${OPENSSL_ROOT}/lib/ssleay32.lib
+            )
+        endif()
     endif()
-
-    include_directories (BEFORE SYSTEM ${OPENSSL_ROOT}/include)
-    set (OPENSSL_LIBS
-        ${OPENSSL_ROOT}/lib/libeay32.lib
-        ${OPENSSL_ROOT}/lib/ssleay32.lib
-    )
 elseif (${CMAKE_SYSTEM_NAME} MATCHES "Darwin")
     find_program(APT_PROGRAM "apt")
     find_program(BREW_PROGRAM "brew")

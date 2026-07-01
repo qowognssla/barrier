@@ -53,6 +53,7 @@
 #include <openssl/x509v3.h>
 #include <openssl/pem.h>
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>

@@ -7,3 +7,5 @@ Icon=barrier
 Terminal=false
 Categories=Utility;RemoteAccess;
 Keywords=keyboard;mouse;sharing;network;share;
+StartupNotify=true
+StartupWMClass=barrier

@@ -48,6 +48,30 @@
 #include "platform/OSXScreen.h"
 #endif
 
+#if BARRIER_HAVE_LIBEI
+#include "platform/EiScreen.h"
+#include <cstdlib>
+#include <cstring>
+
+namespace {
+// True when running under a Wayland session (and the user hasn't opted out),
+// in which case we use the libei backend instead of X11/XTest.
+bool use_wayland_backend()
+{
+    const char* disable = ::getenv("BARRIER_DISABLE_WAYLAND");
+    if (disable != nullptr && disable[0] != '\0') {
+        return false;
+    }
+    const char* type = ::getenv("XDG_SESSION_TYPE");
+    if (type != nullptr && std::strcmp(type, "wayland") == 0) {
+        return true;
+    }
+    const char* wl = ::getenv("WAYLAND_DISPLAY");
+    return (wl != nullptr && wl[0] != '\0');
+}
+}
+#endif
+
 #if defined(__APPLE__)
 #include "platform/OSXDragSimulator.h"
 #endif
@@ -164,6 +188,12 @@ ClientApp::createScreen()
     return new barrier::Screen(new MSWindowsScreen(
         false, args().m_noHooks, args().m_stopOnDeskSwitch, m_events), m_events);
 #elif WINAPI_XWINDOWS
+#if BARRIER_HAVE_LIBEI
+    if (use_wayland_backend()) {
+        LOG((CLOG_INFO "using Wayland (libei) backend for client screen"));
+        return new barrier::Screen(new EiScreen(false, m_events), m_events);
+    }
+#endif
     return new barrier::Screen(new XWindowsScreen(
         new XWindowsImpl(),
         args().m_display, false, args().m_disableXInitThreads,

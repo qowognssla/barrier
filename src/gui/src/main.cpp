@@ -98,9 +98,30 @@ int main(int argc, char* argv[])
 	QApplication::setQuitOnLastWindowClosed(false);
 
     if (QGuiApplication::platformName() == "wayland") {
+#if BARRIER_HAVE_LIBEI
+        // Wayland is supported through the desktop portals (libei). Show a
+        // short, accurate notice once instead of warning on every launch.
+        QSettings waylandSettings;
+        if (!waylandSettings.value("wayland/noticeShown", false).toBool()) {
+            QMessageBox::information(
+                NULL, "Barrier",
+                "You are running on Wayland. Barrier supports Wayland through the "
+                "desktop portals (experimental).\n\n"
+                "- You may be asked to allow remote control the first time it "
+                "connects; the choice is remembered.\n"
+                "- Being controlled (client) works well. Sharing this keyboard/"
+                "mouse (server) is newer -- if screen switching misbehaves, log "
+                "in to an \"Ubuntu on Xorg\" session, or set "
+                "BARRIER_DISABLE_WAYLAND=1.");
+            waylandSettings.setValue("wayland/noticeShown", true);
+        }
+#else
         QMessageBox::warning(
-        NULL, "Barrier",
-        "You are using wayland session, which is currently not fully supported by Barrier.");
+            NULL, "Barrier",
+            "You are using a Wayland session, but this build of Barrier was "
+            "compiled without Wayland (libei) support, so keyboard/mouse sharing "
+            "will not work. Log in to an \"Ubuntu on Xorg\" session instead.");
+#endif
     }
 
 	QSettings settings;

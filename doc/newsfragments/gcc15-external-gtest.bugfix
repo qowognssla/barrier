@@ -1,0 +1,1 @@
+The vendored Google Test/Google Mock are too old to run under GCC 15 at -O2 (the mock objects crash). Building the test suite with `-DBARRIER_USE_EXTERNAL_GTEST=ON` against a distro-provided Google Test (e.g. Ubuntu's libgtest-dev/libgmock-dev) now produces a passing test suite on modern toolchains.

@@ -54,6 +54,28 @@
 #include "platform/OSXScreen.h"
 #endif
 
+#if BARRIER_HAVE_LIBEI
+#include "platform/EiScreen.h"
+#include <cstdlib>
+#include <cstring>
+
+namespace {
+bool use_wayland_backend()
+{
+    const char* disable = ::getenv("BARRIER_DISABLE_WAYLAND");
+    if (disable != nullptr && disable[0] != '\0') {
+        return false;
+    }
+    const char* type = ::getenv("XDG_SESSION_TYPE");
+    if (type != nullptr && std::strcmp(type, "wayland") == 0) {
+        return true;
+    }
+    const char* wl = ::getenv("WAYLAND_DISPLAY");
+    return (wl != nullptr && wl[0] != '\0');
+}
+}
+#endif
+
 #if defined(__APPLE__)
 #include "platform/OSXDragSimulator.h"
 #endif
@@ -613,6 +635,12 @@ ServerApp::createScreen()
     return new barrier::Screen(new MSWindowsScreen(
         true, args().m_noHooks, args().m_stopOnDeskSwitch, m_events), m_events);
 #elif WINAPI_XWINDOWS
+#if BARRIER_HAVE_LIBEI
+    if (use_wayland_backend()) {
+        LOG((CLOG_INFO "using Wayland (libei) backend for server screen"));
+        return new barrier::Screen(new EiScreen(true, m_events), m_events);
+    }
+#endif
     return new barrier::Screen(new XWindowsScreen(
         new XWindowsImpl(),
         args().m_display, true, args().m_disableXInitThreads, 0, m_events), m_events);

@@ -1,0 +1,3 @@
+Wayland server capture now translates keys through a live xkbcommon state, so
+Shift levels, Caps Lock, Num Lock, the numeric keypad and AltGr are forwarded
+to the client correctly (GNOME's InputCapture does not emit modifier events).

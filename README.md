@@ -15,8 +15,12 @@ LTS** machine as the server and a **Windows 11** machine as the client.
     the one-time "allow remote control" approval is remembered with a restore token.
   - **Server** (sharing this keyboard/mouse) captures input through the InputCapture
     portal + pointer barriers.
-  - Modifier combinations (Ctrl+C / Ctrl+V, etc.) are forwarded correctly.
-  - Two-way **text clipboard sync** through the Wayland clipboard bridge.
+  - Full keyboard translation via `xkbcommon`: modifier combos (Ctrl+C/V),
+    Shift levels, **Caps Lock / Num Lock**, the numeric keypad and AltGr all
+    reach the client correctly.
+  - Two-way clipboard sync through the Wayland clipboard bridge — **text, HTML
+    and images**. Images are converted between the client's bitmap format and
+    PNG using `ffmpeg` or Python `Pillow` if either is installed.
   - Selected automatically under Wayland; `BARRIER_DISABLE_WAYLAND=1` forces X11.
 - **Modernized Windows build scripts** — Visual Studio 2022, Qt 6, `windeployqt`,
   Inno Setup 6.

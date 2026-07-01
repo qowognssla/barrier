@@ -39,11 +39,26 @@ EiKeyState::EiKeyState(EiScreen* screen, IEventQueue* events) :
 
 EiKeyState::~EiKeyState()
 {
+    if (xkb_state_ != nullptr) {
+        xkb_state_unref(xkb_state_);
+    }
     if (xkb_keymap_ != nullptr) {
         xkb_keymap_unref(xkb_keymap_);
     }
     if (xkb_ != nullptr) {
         xkb_context_unref(xkb_);
+    }
+}
+
+void
+EiKeyState::recreate_state_locked()
+{
+    if (xkb_state_ != nullptr) {
+        xkb_state_unref(xkb_state_);
+        xkb_state_ = nullptr;
+    }
+    if (xkb_keymap_ != nullptr) {
+        xkb_state_ = xkb_state_new(xkb_keymap_);
     }
 }
 
@@ -60,6 +75,7 @@ EiKeyState::init_default_keymap()
         xkb_keymap_unref(xkb_keymap_);
     }
     xkb_keymap_ = keymap;
+    recreate_state_locked();
 }
 
 void
@@ -88,6 +104,7 @@ EiKeyState::set_keymap_from_fd(int fd, std::size_t size)
             xkb_keymap_unref(xkb_keymap_);
         }
         xkb_keymap_ = keymap;
+        recreate_state_locked();
     }
     LOG((CLOG_DEBUG "ei: adopted keymap from compositor"));
     // NB: do NOT call updateKeyMap() here. This runs on the libei worker thread
@@ -166,16 +183,67 @@ KeyID
 EiKeyState::key_id_for_keycode(std::uint32_t evdev_keycode) const
 {
     std::lock_guard<std::mutex> lock(xkb_mutex_);
-    if (xkb_keymap_ == nullptr) {
+    xkb_keycode_t kc = static_cast<xkb_keycode_t>(evdev_keycode + kXkbEvdevOffset);
+    xkb_keysym_t sym = XKB_KEY_NoSymbol;
+
+    if (xkb_state_ != nullptr) {
+        // Resolve through the live state so Shift level, Caps/Num lock and
+        // AltGr are already applied (e.g. KP_1 vs KP_End depending on NumLock).
+        sym = xkb_state_key_get_one_sym(xkb_state_, kc);
+    } else if (xkb_keymap_ != nullptr) {
+        const xkb_keysym_t* syms = nullptr;
+        int nsyms = xkb_keymap_key_get_syms_by_level(xkb_keymap_, kc, 0, 0, &syms);
+        if (nsyms > 0) {
+            sym = syms[0];
+        }
+    }
+    if (sym == XKB_KEY_NoSymbol) {
         return kKeyNone;
+    }
+    return XWindowsUtil::mapKeySymToKeyID(static_cast<unsigned long>(sym));
+}
+
+void
+EiKeyState::update_xkb_key(std::uint32_t evdev_keycode, bool press)
+{
+    std::lock_guard<std::mutex> lock(xkb_mutex_);
+    if (xkb_state_ == nullptr) {
+        return;
     }
     xkb_keycode_t kc = static_cast<xkb_keycode_t>(evdev_keycode + kXkbEvdevOffset);
-    const xkb_keysym_t* syms = nullptr;
-    int nsyms = xkb_keymap_key_get_syms_by_level(xkb_keymap_, kc, 0, 0, &syms);
-    if (nsyms <= 0 || syms[0] == XKB_KEY_NoSymbol) {
-        return kKeyNone;
+    xkb_state_update_key(xkb_state_, kc, press ? XKB_KEY_DOWN : XKB_KEY_UP);
+}
+
+KeyModifierMask
+EiKeyState::current_barrier_mask() const
+{
+    std::lock_guard<std::mutex> lock(xkb_mutex_);
+    if (xkb_state_ == nullptr) {
+        return 0;
     }
-    return XWindowsUtil::mapKeySymToKeyID(static_cast<unsigned long>(syms[0]));
+    // barrier_mask_from_xkb() locks xkb_mutex_ as well, so translate inline here
+    // to avoid re-entrant locking; both take an xkb mod-index bitmask.
+    xkb_mod_mask_t mods = xkb_state_serialize_mods(
+        xkb_state_, static_cast<xkb_state_component>(
+            XKB_STATE_MODS_DEPRESSED | XKB_STATE_MODS_LATCHED | XKB_STATE_MODS_LOCKED));
+
+    struct { const char* name; KeyModifierMask bit; } table[] = {
+        { XKB_MOD_NAME_SHIFT, KeyModifierShift },
+        { XKB_MOD_NAME_CTRL,  KeyModifierControl },
+        { XKB_MOD_NAME_MOD1,  KeyModifierAlt },
+        { XKB_MOD_NAME_MOD4,  KeyModifierSuper },
+        { XKB_MOD_NAME_MOD5,  KeyModifierAltGr },
+        { XKB_MOD_NAME_CAPS,  KeyModifierCapsLock },
+        { XKB_MOD_NAME_MOD2,  KeyModifierNumLock },
+    };
+    KeyModifierMask out = 0;
+    for (auto& t : table) {
+        xkb_mod_index_t idx = xkb_keymap_mod_get_index(xkb_keymap_, t.name);
+        if (idx != XKB_MOD_INVALID && (mods & (1u << idx)) != 0) {
+            out |= t.bit;
+        }
+    }
+    return out;
 }
 
 KeyModifierMask

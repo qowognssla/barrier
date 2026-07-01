@@ -42,8 +42,10 @@
 
 #include <chrono>
 #include <fstream>
+#include <functional>
 #include <sstream>
 #include <stdexcept>
+#include <vector>
 
 namespace {
 
@@ -76,6 +78,221 @@ void wl_copy(bool primary, const std::string& text)
     }
     fwrite(text.data(), 1, text.size(), f);
     pclose(f);
+}
+
+// Read the raw bytes of a specific MIME type from the CLIPBOARD selection.
+// Unlike wl_paste() this does no newline munging, so it is safe for binary
+// payloads (images). The mime argument is always a fixed literal, so building
+// the command string carries no injection risk.
+std::string wl_paste_type(const char* mime)
+{
+    std::string cmd = std::string("wl-paste --type ") + mime + " 2>/dev/null";
+    FILE* f = popen(cmd.c_str(), "r");
+    if (f == nullptr) {
+        return std::string();
+    }
+    std::string out;
+    char buf[8192];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+        out.append(buf, n);
+    }
+    pclose(f);
+    return out;
+}
+
+// Offer raw bytes on the CLIPBOARD selection under a specific MIME type.
+void wl_copy_type(const char* mime, const std::string& data)
+{
+    std::string cmd = std::string("wl-copy --type ") + mime + " 2>/dev/null";
+    FILE* f = popen(cmd.c_str(), "w");
+    if (f == nullptr) {
+        return;
+    }
+    fwrite(data.data(), 1, data.size(), f);
+    pclose(f);
+}
+
+// Newline-separated list of MIME types currently offered by the CLIPBOARD.
+std::string wl_list_types()
+{
+    FILE* f = popen("wl-paste --list-types 2>/dev/null", "r");
+    if (f == nullptr) {
+        return std::string();
+    }
+    std::string out;
+    char buf[1024];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+        out.append(buf, n);
+    }
+    pclose(f);
+    return out;
+}
+
+bool types_have(const std::string& types, const char* mime)
+{
+    return types.find(mime) != std::string::npos;
+}
+
+uint32_t rd_le32(const std::string& s, size_t off)
+{
+    return  static_cast<uint32_t>(static_cast<unsigned char>(s[off])) |
+           (static_cast<uint32_t>(static_cast<unsigned char>(s[off + 1])) << 8) |
+           (static_cast<uint32_t>(static_cast<unsigned char>(s[off + 2])) << 16) |
+           (static_cast<uint32_t>(static_cast<unsigned char>(s[off + 3])) << 24);
+}
+
+void app_le32(std::string& s, uint32_t v)
+{
+    s += static_cast<char>(v & 0xff);
+    s += static_cast<char>((v >> 8) & 0xff);
+    s += static_cast<char>((v >> 16) & 0xff);
+    s += static_cast<char>((v >> 24) & 0xff);
+}
+
+// Barrier's kBitmap is a BMP *without* the 14-byte BITMAPFILEHEADER (a bare
+// DIB). Prepend a correct file header so wl-clipboard can offer image/bmp.
+std::string dib_to_bmp(const std::string& dib)
+{
+    if (dib.size() < 40) {
+        return std::string();
+    }
+    uint32_t bi_size  = rd_le32(dib, 0);
+    uint16_t bpp      = static_cast<uint16_t>(
+        static_cast<unsigned char>(dib[14]) |
+        (static_cast<unsigned char>(dib[15]) << 8));
+    uint32_t clr_used = rd_le32(dib, 32);
+    uint32_t palette  = 0;
+    if (bpp <= 8) {
+        palette = (clr_used != 0 ? clr_used : (1u << bpp)) * 4u;
+    }
+    uint32_t off   = 14u + bi_size + palette;
+    uint32_t fsize = 14u + static_cast<uint32_t>(dib.size());
+
+    std::string bmp;
+    bmp.reserve(fsize);
+    bmp += 'B';
+    bmp += 'M';
+    app_le32(bmp, fsize);
+    app_le32(bmp, 0);      // bfReserved1/2
+    app_le32(bmp, off);    // bfOffBits
+    bmp += dib;
+    return bmp;
+}
+
+// Strip the 14-byte BITMAPFILEHEADER to get Barrier's kBitmap payload.
+std::string bmp_to_dib(const std::string& bmp)
+{
+    if (bmp.size() < 14 || bmp[0] != 'B' || bmp[1] != 'M') {
+        return std::string();
+    }
+    return bmp.substr(14);
+}
+
+// Read a whole file into a string.
+std::string read_file(const std::string& path)
+{
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        return std::string();
+    }
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+}
+
+// Convert image bytes between "png" and "bmp" using whatever codec the system
+// already provides (ffmpeg, then Python Pillow). Screenshots land on the
+// clipboard as PNG, but Barrier's kBitmap is a BMP -- so both directions are
+// needed. Returns empty if no converter succeeds. BMP output is forced to
+// 24bpp BI_RGB, which is what Barrier's kBitmap expects.
+std::string convert_image(const std::string& input, const char* from, const char* to)
+{
+    if (input.empty() || from == nullptr || to == nullptr) {
+        return std::string();
+    }
+    char tmpl[] = "/tmp/barrier-clipXXXXXX";
+    int fd = mkstemp(tmpl);
+    if (fd < 0) {
+        return std::string();
+    }
+    close(fd);
+    unlink(tmpl);   // we only wanted a unique stem
+    std::string stem(tmpl);
+    std::string inpath  = stem + "." + from;
+    std::string outpath = stem + "." + to;
+    std::string pypath  = stem + ".py";
+
+    {
+        std::ofstream o(inpath, std::ios::binary);
+        if (!o) {
+            return std::string();
+        }
+        o.write(input.data(), static_cast<std::streamsize>(input.size()));
+    }
+
+    bool to_bmp = (std::string(to) == "bmp");
+    std::vector<std::string> cmds;
+    // ffmpeg: force bgr24 for BMP so it is a plain BI_RGB bitmap.
+    cmds.push_back(std::string("ffmpeg -y -loglevel error -i ") + inpath +
+                   (to_bmp ? " -pix_fmt bgr24 " : " ") + outpath + " 2>/dev/null");
+    // Python Pillow fallback (script file avoids shell-quoting the code).
+    {
+        std::ofstream py(pypath);
+        if (py) {
+            py << "import sys\n"
+                  "from PIL import Image\n"
+                  "im = Image.open(sys.argv[1])\n"
+                  "fmt = sys.argv[3].upper()\n"
+                  "if fmt == 'BMP':\n"
+                  "    im = im.convert('RGB')\n"
+                  "im.save(sys.argv[2], fmt)\n";
+        }
+        cmds.push_back(std::string("python3 ") + pypath + " " + inpath + " " +
+                       outpath + " " + to + " 2>/dev/null");
+    }
+
+    std::string out;
+    for (const auto& cmd : cmds) {
+        if (system(cmd.c_str()) == 0) {
+            out = read_file(outpath);
+            if (!out.empty()) {
+                break;
+            }
+        }
+    }
+    unlink(inpath.c_str());
+    unlink(outpath.c_str());
+    unlink(pypath.c_str());
+    return out;
+}
+
+// Read the local clipboard's image as a Barrier kBitmap DIB (headerless BMP),
+// converting from PNG when necessary. Returns empty if there is no image.
+std::string clipboard_image_as_dib(const std::string& types)
+{
+    if (types_have(types, "image/bmp")) {
+        std::string dib = bmp_to_dib(wl_paste_type("image/bmp"));
+        if (!dib.empty()) {
+            return dib;
+        }
+    }
+    if (types_have(types, "image/png")) {
+        std::string bmp = convert_image(wl_paste_type("image/png"), "png", "bmp");
+        std::string dib = bmp_to_dib(bmp);
+        if (!dib.empty()) {
+            return dib;
+        }
+    }
+    return std::string();
+}
+
+// Compact signature of a clipboard payload for change detection / loop breaking.
+std::string clip_sig(const char* kind, const std::string& data)
+{
+    return std::string(kind) + ":" + std::to_string(data.size()) + ":" +
+           std::to_string(std::hash<std::string>{}(data));
 }
 
 KeyModifierMask modifier_bit_for_keycode(uint32_t kc)
@@ -696,26 +913,40 @@ EiScreen::handle_receiver_fd()
             if (capturing_) {
                 uint32_t keycode = ei_event_keyboard_get_key(e);
                 bool press = ei_event_keyboard_get_key_is_press(e);
-                // Maintain the modifier mask from modifier keys as a fallback,
-                // in case the compositor doesn't deliver KEYBOARD_MODIFIERS.
+
+                // Feed the key into the live xkb_state, then read the effective
+                // keysym + modifier mask back out. GNOME's InputCapture does not
+                // emit KEYBOARD_MODIFIERS, so xkb_state (fed by this key stream)
+                // is our source of truth for Shift level, Caps/Num lock and AltGr
+                // -- this is what makes uppercase, Caps Lock and numpad digits
+                // reach the client correctly.
+                key_state_->update_xkb_key(keycode, press);
+                KeyModifierMask mask = key_state_->current_barrier_mask();
+
+                // Fallback for the unlikely case the keymap failed to compile and
+                // no xkb_state exists: track held modifiers by keycode.
                 KeyModifierMask modbit = modifier_bit_for_keycode(keycode);
                 if (modbit != 0) {
                     if (press) current_mask_ |= modbit;
                     else       current_mask_ &= ~modbit;
                 }
+                if (mask == 0) {
+                    mask = current_mask_;
+                }
+
                 KeyID id = key_state_->key_id_for_keycode(keycode);
                 static int s_keylog = 0;
-                if (s_keylog < 50) {
+                if (s_keylog < 60) {
                     LOG((CLOG_INFO "ei: key keycode=%u keyid=0x%x %s mask=0x%x",
                          keycode, static_cast<unsigned>(id), press ? "down" : "up",
-                         static_cast<unsigned>(current_mask_)));
+                         static_cast<unsigned>(mask)));
                     ++s_keylog;
                 }
                 if (id != kKeyNone) {
                     KeyButton button = static_cast<KeyButton>(keycode);
-                    key_state_->onKey(button, press, current_mask_);
+                    key_state_->onKey(button, press, mask);
                     key_state_->sendKeyEvent(getEventTarget(), press, false,
-                                             id, current_mask_, 1, button);
+                                             id, mask, 1, button);
                 }
             }
             break;
@@ -851,12 +1082,38 @@ EiScreen::getClipboard(ClipboardID id, IClipboard* clipboard) const
     if (id != kClipboardClipboard || !wl_clipboard_ok_ || clipboard == nullptr) {
         return false;
     }
-    std::string text = wl_paste(false);
+    // wl-paste serves each MIME type independently, so we can populate every
+    // format Barrier understands (text, HTML and image) from the local
+    // clipboard in one pass.
+    std::string types = wl_list_types();
     clipboard->open(0);
     clipboard->empty();
-    if (!text.empty()) {
-        clipboard->add(IClipboard::kText, text);
+
+    // image: image/bmp is used directly; image/png (e.g. screenshots) is
+    // converted to a BMP DIB.
+    {
+        std::string dib = clipboard_image_as_dib(types);
+        if (!dib.empty()) {
+            clipboard->add(IClipboard::kBitmap, dib);
+        }
     }
+
+    if (types_have(types, "text/html")) {
+        std::string html = wl_paste_type("text/html");
+        if (!html.empty()) {
+            clipboard->add(IClipboard::kHTML, html);
+        }
+    }
+
+    // plain text (only when actually offered, so HTML-only content does not
+    // leak markup into the text format).
+    if (types_have(types, "text/plain") || types.empty()) {
+        std::string text = wl_paste(false);
+        if (!text.empty()) {
+            clipboard->add(IClipboard::kText, text);
+        }
+    }
+
     clipboard->close();
     return true;
 }
@@ -915,22 +1172,60 @@ EiScreen::setClipboard(ClipboardID id, const IClipboard* clipboard)
     if (id != kClipboardClipboard || !wl_clipboard_ok_) {
         return false;
     }
-    std::string text;
+
+    // wl-copy can only advertise a single payload per invocation, so pick the
+    // richest representation available: image > HTML > text. The change-
+    // detection thread uses the same priority, so the signature we record below
+    // matches what it will read back (breaking the echo loop for every format).
+    std::string kind = "text";
+    std::string payload;
+    const char* mime = nullptr;   // nullptr => plain text via wl_copy()
+
     if (clipboard != nullptr && clipboard->open(0)) {
-        if (clipboard->has(IClipboard::kText)) {
-            text = clipboard->get(IClipboard::kText);
+        if (clipboard->has(IClipboard::kBitmap)) {
+            std::string bmp = dib_to_bmp(clipboard->get(IClipboard::kBitmap));
+            if (!bmp.empty()) {
+                // Linux apps overwhelmingly expect image/png for paste, so
+                // offer PNG when we can convert; otherwise fall back to BMP.
+                std::string png = convert_image(bmp, "bmp", "png");
+                if (!png.empty()) {
+                    payload = png;
+                    mime = "image/png";
+                } else {
+                    payload = bmp;
+                    mime = "image/bmp";
+                }
+                kind = "image";
+            }
+        }
+        if (mime == nullptr && kind != "image" &&
+            clipboard->has(IClipboard::kHTML)) {
+            payload = clipboard->get(IClipboard::kHTML);
+            mime = "text/html";
+            kind = "html";
+        }
+        if (mime == nullptr && kind == "text" &&
+            clipboard->has(IClipboard::kText)) {
+            payload = clipboard->get(IClipboard::kText);
         }
         clipboard->close();
     }
+
     {
-        // Remember what we pushed so the poller doesn't echo it back as a
-        // local change (which would loop it back to the client).
+        // Remember what we pushed so the change watcher doesn't echo it back as
+        // a local change (which would loop it back to the client).
         std::lock_guard<std::mutex> lock(clip_mutex_);
-        clip_last_set_ = text;
-        clip_last_seen_ = text;
+        std::string sig = clip_sig(kind.c_str(), payload);
+        clip_last_set_ = sig;
+        clip_last_seen_ = sig;
     }
-    LOG((CLOG_INFO "ei: set local clipboard from remote (%zu bytes)", text.size()));
-    wl_copy(false, text);
+    LOG((CLOG_INFO "ei: set local clipboard from remote (%s, %zu bytes)",
+         kind.c_str(), payload.size()));
+    if (mime == nullptr) {
+        wl_copy(false, payload);   // plain text (also clears when empty)
+    } else {
+        wl_copy_type(mime, payload);
+    }
     return true;
 }
 
@@ -986,14 +1281,36 @@ EiScreen::clipboard_poll_func()
     FILE* f = fdopen(fds[0], "r");
     char line[64];
     while (clip_running_.load() && f != nullptr && fgets(line, sizeof(line), f) != nullptr) {
-        // the clipboard changed; fetch it and forward genuine local changes
-        std::string text = wl_paste(false);
+        // The clipboard changed. Signature the richest representation we can
+        // actually forward (same image > HTML > text priority as setClipboard)
+        // so genuine local changes are detected while our own writes are not
+        // echoed back to the client.
+        std::string types = wl_list_types();
+        std::string kind;
+        std::string payload;
+        // Sign the raw bytes of the primary representation. The image priority
+        // (png before bmp) matches what setClipboard offers, so our own writes
+        // produce a matching signature and are not echoed back.
+        if (types_have(types, "image/png")) {
+            kind = "image";
+            payload = wl_paste_type("image/png");
+        } else if (types_have(types, "image/bmp")) {
+            kind = "image";
+            payload = wl_paste_type("image/bmp");
+        } else if (types_have(types, "text/html")) {
+            kind = "html";
+            payload = wl_paste_type("text/html");
+        } else {
+            kind = "text";
+            payload = wl_paste(false);
+        }
+        std::string sig = clip_sig(kind.c_str(), payload);
         bool changed = false;
         {
             std::lock_guard<std::mutex> lock(clip_mutex_);
-            if (text != clip_last_seen_) {
-                clip_last_seen_ = text;
-                if (text != clip_last_set_ && !text.empty()) {
+            if (sig != clip_last_seen_) {
+                clip_last_seen_ = sig;
+                if (sig != clip_last_set_ && !payload.empty()) {
                     changed = true;
                 }
             }

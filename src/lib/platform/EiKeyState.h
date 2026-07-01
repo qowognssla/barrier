@@ -41,10 +41,22 @@ public:
     void                set_keymap_from_fd(int fd, std::size_t size);
 
     //! Map an evdev keycode (as delivered by libei capture) to a Barrier KeyID.
+    //! Uses the live xkb_state, so the keysym already reflects Shift level,
+    //! Caps/Num lock and AltGr (e.g. numpad digits vs. arrows).
     KeyID               key_id_for_keycode(std::uint32_t evdev_keycode) const;
 
     //! Convert an xkb modifier bitmask (from libei) to a Barrier modifier mask.
     KeyModifierMask     barrier_mask_from_xkb(std::uint32_t xkb_mods) const;
+
+    //! Feed a captured key press/release into the live xkb_state so that the
+    //! keymap's modifier and lock (Caps/Num) state stays current. GNOME's
+    //! InputCapture does not emit KEYBOARD_MODIFIERS events, so we track the
+    //! state ourselves from the key stream.
+    void                update_xkb_key(std::uint32_t evdev_keycode, bool press);
+
+    //! Effective Barrier modifier mask derived from the live xkb_state
+    //! (depressed + latched + locked), including Caps/Num lock.
+    KeyModifierMask     current_barrier_mask() const;
 
     // IKeyState overrides
     bool                fakeCtrlAltDel() override;
@@ -58,9 +70,14 @@ protected:
     void                fakeKey(const Keystroke& keystroke) override;
 
 private:
+    // (re)create xkb_state_ from the current xkb_keymap_. Caller holds xkb_mutex_.
+    void                recreate_state_locked();
+
     EiScreen*           screen_ = nullptr;
     struct xkb_context* xkb_ = nullptr;
     struct xkb_keymap*  xkb_keymap_ = nullptr;
+    // live modifier/lock state, fed by update_xkb_key() on the worker thread.
+    struct xkb_state*   xkb_state_ = nullptr;
     // xkb_keymap_ is read on the main thread (getKeyMap/key mapping) and
     // replaced on the libei worker thread (set_keymap_from_fd); guard it.
     mutable std::mutex  xkb_mutex_;

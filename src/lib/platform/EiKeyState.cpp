@@ -24,10 +24,60 @@
 #include <xkbcommon/xkbcommon-names.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <cstdio>
 #include <cstring>
+#include <dirent.h>
+#include <X11/extensions/XTest.h>
+#include <X11/keysym.h>
 
 // xkb keycodes are evdev keycodes offset by 8; libei expects evdev keycodes.
 static const uint32_t kXkbEvdevOffset = 8;
+
+// Read the real Caps/Num/Scroll lock state from the keyboard LEDs in
+// /sys/class/leds (entries named like "input3::numlock"). The compositor
+// keeps the LEDs in sync with its xkb state, and unlike that state the LEDs
+// are readable by us -- toggles made while input capture is inactive never
+// reach our own xkb_state. Returns false if no lock LED exists (then the
+// caller must fall back to the shadowed xkb state).
+static bool
+read_lock_leds(KeyModifierMask& mask)
+{
+    bool found = false;
+    mask = 0;
+    DIR* dir = opendir("/sys/class/leds");
+    if (dir == nullptr) {
+        return false;
+    }
+    struct dirent* entry;
+    while ((entry = readdir(dir)) != nullptr) {
+        const char* name = entry->d_name;
+        KeyModifierMask bit;
+        if (strstr(name, "::numlock") != nullptr) {
+            bit = KeyModifierNumLock;
+        } else if (strstr(name, "::capslock") != nullptr) {
+            bit = KeyModifierCapsLock;
+        } else if (strstr(name, "::scrolllock") != nullptr) {
+            bit = KeyModifierScrollLock;
+        } else {
+            continue;
+        }
+        char path[512];
+        snprintf(path, sizeof(path), "/sys/class/leds/%s/brightness", name);
+        FILE* f = fopen(path, "r");
+        if (f != nullptr) {
+            int value = 0;
+            if (fscanf(f, "%d", &value) == 1) {
+                found = true;
+                if (value > 0) {
+                    mask |= bit;   // any keyboard with the LED lit counts
+                }
+            }
+            fclose(f);
+        }
+    }
+    closedir(dir);
+    return found;
+}
 
 EiKeyState::EiKeyState(EiScreen* screen, IEventQueue* events) :
     KeyState(events),
@@ -39,6 +89,9 @@ EiKeyState::EiKeyState(EiScreen* screen, IEventQueue* events) :
 
 EiKeyState::~EiKeyState()
 {
+    if (x_display_ != nullptr) {
+        XCloseDisplay(static_cast<Display*>(x_display_));
+    }
     if (xkb_state_ != nullptr) {
         xkb_state_unref(xkb_state_);
     }
@@ -300,9 +353,159 @@ EiKeyState::fakeCtrlAltDel()
 KeyModifierMask
 EiKeyState::pollActiveModifiers() const
 {
-    // As an injection-only (secondary) screen we don't read the compositor's
-    // live modifier state; report none and rely on shadowed state.
-    return 0;
+    // The toggle state reported here is what the server sends to clients (it
+    // is queried at every screen switch) and what seeds KeyState::m_mask, so
+    // it must reflect the real session state: prefer the keyboard LEDs for
+    // the lock modifiers and the shadowed xkb state for everything else.
+    KeyModifierMask mask = current_barrier_mask();
+    KeyModifierMask leds = 0;
+    if (read_lock_leds(leds)) {
+        mask &= ~(KeyModifierCapsLock | KeyModifierNumLock | KeyModifierScrollLock);
+        mask |= leds;
+    }
+    return mask;
+}
+
+KeyModifierMask
+EiKeyState::sync_locked_mods_from_leds()
+{
+    KeyModifierMask leds = 0;
+    if (!read_lock_leds(leds)) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(xkb_mutex_);
+    if (xkb_keymap_ == nullptr) {
+        return 0;
+    }
+
+    // What our shadowed state currently believes (it follows lock keys typed
+    // while on a client, which the compositor -- and thus the LED -- never
+    // processes).
+    KeyModifierMask cur = 0;
+    if (xkb_state_ != nullptr) {
+        struct { const char* name; KeyModifierMask bit; } table[] = {
+            { XKB_MOD_NAME_CAPS, KeyModifierCapsLock },
+            { XKB_MOD_NAME_MOD2, KeyModifierNumLock },
+            { "Mod3",            KeyModifierScrollLock },
+        };
+        for (const auto& t : table) {
+            if (xkb_state_mod_name_is_active(xkb_state_, t.name,
+                                             XKB_STATE_MODS_LOCKED) > 0) {
+                cur |= t.bit;
+            }
+        }
+    }
+
+    // Per-lock merge: a changed LED means the user toggled it on the server
+    // screen (authoritative); an unchanged LED keeps the shadowed value so
+    // client-side toggles survive across activations.
+    KeyModifierMask target;
+    KeyModifierMask adopted_changes = 0;
+    if (last_led_mask_ < 0) {
+        target = leds;
+    } else {
+        const KeyModifierMask prev = static_cast<KeyModifierMask>(last_led_mask_);
+        const KeyModifierMask all[] = {
+            KeyModifierCapsLock, KeyModifierNumLock, KeyModifierScrollLock
+        };
+        target = 0;
+        for (KeyModifierMask bit : all) {
+            if (((leds ^ prev) & bit) != 0) {
+                target |= (leds & bit);
+                adopted_changes |= bit;
+            } else {
+                target |= (cur & bit);
+            }
+        }
+    }
+    last_led_mask_ = static_cast<int>(leds);
+
+    // Fresh state: clears any modifier stuck from a previous capture (a press
+    // whose release we never saw) and applies the lock state so keysym
+    // translation (numpad digits vs. arrows, letter case) matches what the
+    // user expects.
+    recreate_state_locked();
+    if (xkb_state_ == nullptr) {
+        return adopted_changes;
+    }
+    struct { KeyModifierMask bit; const char* names[2]; } locks[] = {
+        { KeyModifierCapsLock,   { XKB_MOD_NAME_CAPS, nullptr } },
+        { KeyModifierNumLock,    { "NumLock", XKB_MOD_NAME_MOD2 } },
+        { KeyModifierScrollLock, { "ScrollLock", "Mod3" } },
+    };
+    xkb_mod_mask_t locked = 0;
+    for (const auto& l : locks) {
+        if ((target & l.bit) == 0) {
+            continue;
+        }
+        for (const char* name : l.names) {
+            if (name == nullptr) {
+                continue;
+            }
+            xkb_mod_index_t idx = xkb_keymap_mod_get_index(xkb_keymap_, name);
+            if (idx != XKB_MOD_INVALID) {
+                locked |= (1u << idx);
+            }
+        }
+    }
+    xkb_state_update_mask(xkb_state_, 0, 0, locked, 0, 0, 0);
+    LOG((CLOG_DEBUG "ei: synced lock modifiers (leds=0x%x shadowed=0x%x -> 0x%x, "
+         "client resync=0x%x)",
+         static_cast<unsigned>(leds), static_cast<unsigned>(cur),
+         static_cast<unsigned>(target), static_cast<unsigned>(adopted_changes)));
+    return adopted_changes;
+}
+
+void
+EiKeyState::replay_lock_toggles(KeyModifierMask locks)
+{
+    // Runs on the glib worker thread; uses its own X connection. XWayland
+    // routes XTEST through emulated input, so this updates the real seat's
+    // lock state (and the LEDs the next sync reads back).
+    if (x_display_failed_) {
+        return;
+    }
+    Display* dpy = static_cast<Display*>(x_display_);
+    if (dpy == nullptr) {
+        dpy = XOpenDisplay(nullptr);
+        if (dpy == nullptr) {
+            x_display_failed_ = true;
+            LOG((CLOG_WARN "ei: cannot open X display for lock-key replay; "
+                 "Num/Caps lock may drift between server and client"));
+            return;
+        }
+        x_display_ = dpy;
+    }
+    struct { KeyModifierMask bit; KeySym sym; } locksyms[] = {
+        { KeyModifierNumLock,    XK_Num_Lock },
+        { KeyModifierCapsLock,   XK_Caps_Lock },
+        { KeyModifierScrollLock, XK_Scroll_Lock },
+    };
+    KeyModifierMask replayed = 0;
+    for (const auto& l : locksyms) {
+        if ((locks & l.bit) == 0) {
+            continue;
+        }
+        KeyCode kc = XKeysymToKeycode(dpy, l.sym);
+        if (kc == 0) {
+            continue;
+        }
+        XTestFakeKeyEvent(dpy, kc, True, CurrentTime);
+        XTestFakeKeyEvent(dpy, kc, False, CurrentTime);
+        replayed |= l.bit;
+    }
+    XFlush(dpy);
+
+    // The replay flips the LEDs; fold that into the expected LED state, or
+    // the next sync would misread it as a server-side toggle and bounce a
+    // redundant lock toggle back to the client (double-toggle).
+    if (replayed != 0) {
+        std::lock_guard<std::mutex> lock(xkb_mutex_);
+        if (last_led_mask_ >= 0) {
+            last_led_mask_ = static_cast<int>(
+                static_cast<KeyModifierMask>(last_led_mask_) ^ replayed);
+        }
+    }
 }
 
 SInt32

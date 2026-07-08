@@ -47,7 +47,13 @@ static const UInt32        kMaxHelloLength = 1024;
 static const double        kKeepAliveRate = 3.0;
 
 // number of skipped kMsgCKeepAlive messages that indicates a problem
-static const double        kKeepAlivesUntilDeath = 3.0;
+// Allow slow clipboard owners and image conversion to temporarily occupy the
+// event loop without declaring a healthy peer dead.  The Wayland clipboard
+// bridge can legitimately spend up to 5 seconds reading an image and another
+// 10 seconds converting it, while three missed 3-second heartbeats previously
+// disconnected the session after only 9 seconds.  Keep sending heartbeats at
+// the normal rate, but require ten consecutive misses before disconnecting.
+static const double        kKeepAlivesUntilDeath = 10.0;
 
 // obsolete heartbeat stuff
 static const double        kHeartRate = -1.0;

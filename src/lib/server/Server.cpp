@@ -1265,6 +1265,15 @@ Server::handleClipboardGrabbed(const Event& event, void* vclient)
 			client->grabClipboard(info->m_id);
 		}
 	}
+
+	// A primary platform may prepare a slow clipboard asynchronously so the
+	// screen switch and heartbeat event loop are never blocked. If preparation
+	// completed after control already moved to another screen, fetch the now
+	// cached data and forward it immediately instead of waiting for the next
+	// trip through the primary screen.
+	if (grabber == m_primaryClient && m_active != m_primaryClient) {
+		onClipboardChanged(grabber, info->m_id, info->m_sequenceNumber);
+	}
 }
 
 void

@@ -58,6 +58,26 @@ public:
     //! (depressed + latched + locked), including Caps/Num lock.
     KeyModifierMask     current_barrier_mask() const;
 
+    //! Reset the live xkb_state and set its locked modifiers (Caps/Num/Scroll
+    //! lock) from the keyboard LEDs in /sys/class/leds. The compositor offers
+    //! no API for its lock state, and toggles made while capture is inactive
+    //! are invisible to us -- the LEDs are the only truthful source. Called at
+    //! each capture activation. A lock LED that did NOT change since the last
+    //! sync keeps our shadowed value instead, so lock keys typed while on a
+    //! client (which never reach the compositor) are not clobbered.
+    //! Returns the lock bits adopted from a CHANGED LED (i.e. toggled on the
+    //! server screen since the last sync): the client missed those toggles and
+    //! must be sent synthetic lock-key events to stay in sync -- a mismatched
+    //! CapsLock makes the client wrap every letter in compensating
+    //! CapsLock/Shift strokes, which breaks IME composition (Korean).
+    KeyModifierMask     sync_locked_mods_from_leds();
+
+    //! Replay lock-key toggles (Caps/Num/Scroll, given as Barrier modifier
+    //! bits) into the local session via XTest/XWayland. Used after returning
+    //! to this screen for lock keys typed while input was captured -- those
+    //! were redirected wholesale, so the compositor never processed them.
+    void                replay_lock_toggles(KeyModifierMask locks);
+
     // IKeyState overrides
     bool                fakeCtrlAltDel() override;
     KeyModifierMask     pollActiveModifiers() const override;
@@ -81,4 +101,10 @@ private:
     // xkb_keymap_ is read on the main thread (getKeyMap/key mapping) and
     // replaced on the libei worker thread (set_keymap_from_fd); guard it.
     mutable std::mutex  xkb_mutex_;
+
+    // LED lock mask observed at the previous sync (-1 = never synced)
+    int                 last_led_mask_ = -1;
+    // lazily opened X (XWayland) connection for replay_lock_toggles()
+    void*               x_display_ = nullptr;
+    bool                x_display_failed_ = false;
 };

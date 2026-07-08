@@ -96,6 +96,7 @@ public:
 private:
     const int*            getUnblockPipe();
     const int*            getUnblockPipeForThread(ArchThread);
+    void                setCloseOnExec(int fd);
     void                setBlockingOnSocket(int fd, bool blocking);
     void                throwError(int);
     void                throwNameError(int);

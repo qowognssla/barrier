@@ -21,6 +21,7 @@
 #include "barrier/IPrimaryScreen.h"
 #include "barrier/IScreen.h"
 #include "barrier/IClipboard.h"
+#include "barrier/Clipboard.h"
 #include "barrier/protocol_types.h"
 #include "common/DataDirectories.h"
 #include "base/IEventQueue.h"
@@ -50,11 +51,16 @@
 namespace {
 
 // --- Wayland clipboard bridge helpers (wl-clipboard) ----------------------
+//
+// Every one-shot wl-paste/wl-copy runs under coreutils `timeout`: these are
+// invoked synchronously (getClipboard runs on Barrier's main event loop), and
+// a clipboard owner that never answers would otherwise hang the whole server
+// -- no screen switching, no input -- forever.
 
 std::string wl_paste(bool primary)
 {
-    const char* cmd = primary ? "wl-paste --primary --no-newline 2>/dev/null"
-                              : "wl-paste --no-newline 2>/dev/null";
+    const char* cmd = primary ? "timeout 5 wl-paste --primary --no-newline 2>/dev/null"
+                              : "timeout 5 wl-paste --no-newline 2>/dev/null";
     FILE* f = popen(cmd, "r");
     if (f == nullptr) {
         return std::string();
@@ -71,7 +77,8 @@ std::string wl_paste(bool primary)
 
 void wl_copy(bool primary, const std::string& text)
 {
-    const char* cmd = primary ? "wl-copy --primary 2>/dev/null" : "wl-copy 2>/dev/null";
+    const char* cmd = primary ? "timeout 5 wl-copy --primary 2>/dev/null"
+                              : "timeout 5 wl-copy 2>/dev/null";
     FILE* f = popen(cmd, "w");
     if (f == nullptr) {
         return;
@@ -86,7 +93,7 @@ void wl_copy(bool primary, const std::string& text)
 // the command string carries no injection risk.
 std::string wl_paste_type(const char* mime)
 {
-    std::string cmd = std::string("wl-paste --type ") + mime + " 2>/dev/null";
+    std::string cmd = std::string("timeout 5 wl-paste --type ") + mime + " 2>/dev/null";
     FILE* f = popen(cmd.c_str(), "r");
     if (f == nullptr) {
         return std::string();
@@ -104,7 +111,7 @@ std::string wl_paste_type(const char* mime)
 // Offer raw bytes on the CLIPBOARD selection under a specific MIME type.
 void wl_copy_type(const char* mime, const std::string& data)
 {
-    std::string cmd = std::string("wl-copy --type ") + mime + " 2>/dev/null";
+    std::string cmd = std::string("timeout 5 wl-copy --type ") + mime + " 2>/dev/null";
     FILE* f = popen(cmd.c_str(), "w");
     if (f == nullptr) {
         return;
@@ -114,20 +121,29 @@ void wl_copy_type(const char* mime, const std::string& data)
 }
 
 // Newline-separated list of MIME types currently offered by the CLIPBOARD.
-std::string wl_list_types()
+// Returns false when the listing could not be obtained in time. This is the
+// cheap probe guarding every clipboard read: without a data-control protocol
+// wl-paste needs a focus/offer handshake that never completes while a drag
+// grab is active, so during drags each clipboard call would block for its
+// full timeout -- freezing the main loop (and thus all input) for many
+// seconds right when the pointer crosses screens.
+bool wl_list_types(std::string& out)
 {
-    FILE* f = popen("wl-paste --list-types 2>/dev/null", "r");
+    out.clear();
+    FILE* f = popen("timeout 0.5 wl-paste --list-types 2>/dev/null", "r");
     if (f == nullptr) {
-        return std::string();
+        return false;
     }
-    std::string out;
     char buf[1024];
     size_t n;
     while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
         out.append(buf, n);
     }
-    pclose(f);
-    return out;
+    int status = pclose(f);
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 124) {
+        return false;   // timed out: clipboard unreachable right now
+    }
+    return true;
 }
 
 bool types_have(const std::string& types, const char* mime)
@@ -235,7 +251,7 @@ std::string convert_image(const std::string& input, const char* from, const char
     bool to_bmp = (std::string(to) == "bmp");
     std::vector<std::string> cmds;
     // ffmpeg: force bgr24 for BMP so it is a plain BI_RGB bitmap.
-    cmds.push_back(std::string("ffmpeg -y -loglevel error -i ") + inpath +
+    cmds.push_back(std::string("timeout 10 ffmpeg -y -loglevel error -i ") + inpath +
                    (to_bmp ? " -pix_fmt bgr24 " : " ") + outpath + " 2>/dev/null");
     // Python Pillow fallback (script file avoids shell-quoting the code).
     {
@@ -249,7 +265,7 @@ std::string convert_image(const std::string& input, const char* from, const char
                   "    im = im.convert('RGB')\n"
                   "im.save(sys.argv[2], fmt)\n";
         }
-        cmds.push_back(std::string("python3 ") + pypath + " " + inpath + " " +
+        cmds.push_back(std::string("timeout 10 python3 ") + pypath + " " + inpath + " " +
                        outpath + " " + to + " 2>/dev/null");
     }
 
@@ -356,14 +372,16 @@ void rd_session_created_cb(GObject* source, GAsyncResult* res, gpointer data)
 void ic_activated_cb(XdpInputCaptureSession*, guint activation_id, GVariant* options, gpointer data)
 {
     double cx = -1.0, cy = -1.0;
+    guint barrier_id = 0;
     if (options != nullptr) {
         gchar* dbg = g_variant_print(options, TRUE);
         LOG((CLOG_INFO "ei: capture activated, options: %s", dbg != nullptr ? dbg : "(none)"));
         g_free(dbg);
         g_variant_lookup(options, "cursor_position", "(dd)", &cx, &cy);
+        g_variant_lookup(options, "barrier_id", "u", &barrier_id);
     }
     static_cast<EiScreen*>(data)->on_capture_activated(
-        activation_id, static_cast<int>(cx), static_cast<int>(cy));
+        activation_id, static_cast<int>(cx), static_cast<int>(cy), barrier_id);
 }
 
 void ic_barriers_set_cb(GObject* source, GAsyncResult* res, gpointer)
@@ -390,6 +408,69 @@ void ic_deactivated_cb(XdpInputCaptureSession*, guint, GVariant*, gpointer data)
 void ic_zones_changed_cb(XdpInputCaptureSession*, GVariant*, gpointer data)
 {
     static_cast<EiScreen*>(data)->on_capture_zones_changed();
+}
+
+void ic_disabled_cb(XdpInputCaptureSession*, GVariant*, gpointer data)
+{
+    static_cast<EiScreen*>(data)->on_capture_disabled();
+}
+
+void ic_session_closed_cb(XdpSession*, gpointer data)
+{
+    static_cast<EiScreen*>(data)->on_capture_session_closed();
+}
+
+void rd_session_closed_cb(XdpSession*, gpointer data)
+{
+    static_cast<EiScreen*>(data)->on_rd_session_closed();
+}
+
+gboolean restart_capture_timeout_cb(gpointer data)
+{
+    static_cast<EiScreen*>(data)->glib_restart_input_capture();
+    return G_SOURCE_REMOVE;
+}
+
+gboolean reenable_capture_timeout_cb(gpointer data)
+{
+    static_cast<EiScreen*>(data)->glib_reenable_capture();
+    return G_SOURCE_REMOVE;
+}
+
+gboolean restart_remote_desktop_timeout_cb(gpointer data)
+{
+    static_cast<EiScreen*>(data)->glib_restart_remote_desktop();
+    return G_SOURCE_REMOVE;
+}
+
+// context for the activation watchdog (which activation it is guarding)
+struct ActivationWatch {
+    EiScreen* screen;
+    guint     activation_id;
+};
+
+gboolean activation_watchdog_cb(gpointer data)
+{
+    ActivationWatch* w = static_cast<ActivationWatch*>(data);
+    w->screen->glib_activation_watchdog(w->activation_id);
+    delete w;
+    return G_SOURCE_REMOVE;
+}
+
+gboolean activation_stall_cb(gpointer data)
+{
+    ActivationWatch* w = static_cast<ActivationWatch*>(data);
+    w->screen->glib_activation_stall_check(w->activation_id);
+    delete w;
+    return G_SOURCE_REMOVE;
+}
+
+gboolean activation_hard_release_cb(gpointer data)
+{
+    ActivationWatch* w = static_cast<ActivationWatch*>(data);
+    w->screen->glib_activation_hard_release(w->activation_id);
+    delete w;
+    return G_SOURCE_REMOVE;
 }
 
 void ic_session_created_cb(GObject* source, GAsyncResult* res, gpointer data)
@@ -425,6 +506,12 @@ gboolean release_capture_idle_cb(gpointer data)
     return G_SOURCE_REMOVE;
 }
 
+gboolean replay_lock_toggles_cb(gpointer data)
+{
+    static_cast<EiScreen*>(data)->glib_replay_lock_toggles();
+    return G_SOURCE_REMOVE;
+}
+
 } // namespace
 
 EiScreen::EiScreen(bool isPrimary, IEventQueue* events) :
@@ -452,6 +539,7 @@ EiScreen::EiScreen(bool isPrimary, IEventQueue* events) :
     if (wl_clipboard_ok_) {
         clip_running_ = true;
         clip_thread_ = std::thread(&EiScreen::clipboard_poll_func, this);
+        clip_prepare_thread_ = std::thread(&EiScreen::clipboard_prepare_func, this);
         LOG((CLOG_INFO "ei: clipboard sync enabled via wl-clipboard"));
     }
     else {
@@ -475,16 +563,18 @@ EiScreen::~EiScreen()
         glib_thread_.join();
     }
     clip_running_ = false;
-    if (clip_watch_pid_ > 0) {
-        // stop wl-paste --watch so the reader thread unblocks from fgets()
-        kill(clip_watch_pid_, SIGTERM);
+    clip_prepare_cv_.notify_all();
+    int watch_pid = clip_watch_pid_.load();
+    if (watch_pid > 0) {
+        // stop wl-paste --watch so the reader thread unblocks from fgets();
+        // the thread itself reaps the child before exiting
+        kill(watch_pid, SIGTERM);
     }
     if (clip_thread_.joinable()) {
         clip_thread_.join();
     }
-    if (clip_watch_pid_ > 0) {
-        waitpid(clip_watch_pid_, nullptr, 0);   // reap wl-paste --watch
-        clip_watch_pid_ = -1;
+    if (clip_prepare_thread_.joinable()) {
+        clip_prepare_thread_.join();
     }
     delete key_state_;
 }
@@ -517,7 +607,14 @@ EiScreen::glib_thread_func()
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (ic_session_ != nullptr) {
-            xdp_input_capture_session_disable(reinterpret_cast<XdpInputCaptureSession*>(ic_session_));
+            XdpInputCaptureSession* ic =
+                reinterpret_cast<XdpInputCaptureSession*>(ic_session_);
+            XdpSession* inner = xdp_input_capture_session_get_session(ic);
+            if (inner != nullptr) {
+                g_signal_handlers_disconnect_by_data(inner, this);
+            }
+            g_signal_handlers_disconnect_by_data(ic, this);
+            xdp_input_capture_session_disable(ic);
             g_object_unref(ic_session_);
             ic_session_ = nullptr;
         }
@@ -525,11 +622,18 @@ EiScreen::glib_thread_func()
             g_object_unref(b);
         }
         barriers_kept_.clear();
+        if (receiver_source_ != nullptr) {
+            g_source_destroy(static_cast<GSource*>(receiver_source_));
+            g_source_unref(static_cast<GSource*>(receiver_source_));
+            receiver_source_ = nullptr;
+        }
         if (ei_receiver_ != nullptr) {
             ei_unref(ei_receiver_);
             ei_receiver_ = nullptr;
         }
         if (session_ != nullptr) {
+            g_signal_handlers_disconnect_by_data(
+                reinterpret_cast<XdpSession*>(session_), this);
             xdp_session_close(reinterpret_cast<XdpSession*>(session_));
             g_object_unref(session_);
             session_ = nullptr;
@@ -575,6 +679,10 @@ EiScreen::on_session_started(struct _XdpSession* session)
         std::lock_guard<std::mutex> lock(mutex_);
         session_ = session;
     }
+    // reconnect if the portal closes the session behind our back (portal
+    // restart, permission revoked, ...) -- otherwise injection dies silently
+    g_signal_connect(reinterpret_cast<XdpSession*>(session), "closed",
+                     G_CALLBACK(rd_session_closed_cb), this);
     char* token = xdp_session_get_restore_token(reinterpret_cast<XdpSession*>(session));
     if (token != nullptr) {
         save_restore_token(token);
@@ -589,6 +697,46 @@ EiScreen::on_session_failed(const std::string& message)
 {
     LOG((CLOG_ERR "ei: portal session failed: %s", message.c_str()));
     session_ready_ = false;
+}
+
+void
+EiScreen::on_rd_session_closed()
+{
+    // check before locking: libportal can emit "closed" synchronously from
+    // xdp_session_close()/unref while our shutdown/restart code holds mutex_
+    if (stopping_.load()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    LOG((CLOG_ERR "ei: RemoteDesktop portal session closed externally; reconnecting"));
+    session_ready_ = false;
+    if (!restart_pending_) {
+        restart_pending_ = true;
+        GSource* src = g_timeout_source_new(2000);
+        g_source_set_callback(src, restart_remote_desktop_timeout_cb, this, nullptr);
+        g_source_attach(src, glib_ctx_);
+        g_source_unref(src);
+    }
+}
+
+void
+EiScreen::glib_restart_remote_desktop()
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    restart_pending_ = false;
+    if (stopping_.load()) {
+        return;
+    }
+    LOG((CLOG_INFO "ei: recreating RemoteDesktop portal session"));
+    if (session_ != nullptr) {
+        // already closed externally; detach our "closed" handler and drop it
+        g_signal_handlers_disconnect_by_data(
+            reinterpret_cast<XdpSession*>(session_), this);
+        g_object_unref(session_);
+        session_ = nullptr;
+    }
+    session_ready_ = false;
+    start_remote_desktop();
 }
 
 void
@@ -650,8 +798,16 @@ EiScreen::on_capture_session_created(struct _XdpInputCaptureSession* session)
     g_signal_connect(ic, "activated",      G_CALLBACK(ic_activated_cb),      this);
     g_signal_connect(ic, "deactivated",    G_CALLBACK(ic_deactivated_cb),    this);
     g_signal_connect(ic, "zones-changed",  G_CALLBACK(ic_zones_changed_cb),  this);
+    g_signal_connect(ic, "disabled",       G_CALLBACK(ic_disabled_cb),       this);
+    // the underlying portal session can be closed externally (portal restart,
+    // permission revoked, logout of another session, ...): recreate it, or the
+    // server silently never captures again
+    XdpSession* inner = xdp_input_capture_session_get_session(ic);
+    if (inner != nullptr) {
+        g_signal_connect(inner, "closed", G_CALLBACK(ic_session_closed_cb), this);
+    }
 
-    // read the screen layout (first zone) for our shape
+    // read the screen layout (all zones) for our shape and place the barriers
     on_capture_zones_changed();
 
     // connect the EIS receiver to read captured events
@@ -676,9 +832,8 @@ EiScreen::on_capture_session_created(struct _XdpInputCaptureSession* session)
     GSource* rsrc = g_unix_fd_source_new(rfd, G_IO_IN);
     g_source_set_callback(rsrc, G_SOURCE_FUNC(receiver_fd_cb), this, nullptr);
     g_source_attach(rsrc, glib_ctx_);
-    g_source_unref(rsrc);
+    receiver_source_ = rsrc;   // keep the ref; destroyed on restart/shutdown
 
-    update_pointer_barriers();
     xdp_input_capture_session_enable(ic);
     session_ready_ = true;
     LOG((CLOG_INFO "ei: InputCapture portal session active; ready to capture input"));
@@ -695,17 +850,44 @@ EiScreen::on_capture_zones_changed()
     if (ic_session_ == nullptr) return;
     GList* zones = xdp_input_capture_session_get_zones(
         reinterpret_cast<XdpInputCaptureSession*>(ic_session_));
-    if (zones != nullptr) {
-        XdpInputCaptureZone* zone = static_cast<XdpInputCaptureZone*>(zones->data);
+
+    // Collect every zone (one per monitor). The screen shape reported to the
+    // server is their bounding box, like the X11 backend's virtual screen.
+    zones_.clear();
+    SInt32 minx = 0, miny = 0, maxx = 0, maxy = 0;
+    bool first = true;
+    for (GList* l = zones; l != nullptr; l = l->next) {
+        XdpInputCaptureZone* zone = static_cast<XdpInputCaptureZone*>(l->data);
         guint w = 0, h = 0; gint zx = 0, zy = 0;
         g_object_get(zone, "width", &w, "height", &h, "x", &zx, "y", &zy, nullptr);
-        if (w > 0 && h > 0) {
-            x_ = zx; y_ = zy;
-            w_ = static_cast<SInt32>(w);
-            h_ = static_cast<SInt32>(h);
-            LOG((CLOG_DEBUG "ei: capture zone %dx%d+%d+%d", w_, h_, x_, y_));
+        if (w == 0 || h == 0) {
+            continue;
+        }
+        Zone z{ zx, zy, static_cast<SInt32>(w), static_cast<SInt32>(h) };
+        zones_.push_back(z);
+        LOG((CLOG_INFO "ei: capture zone %d: %dx%d+%d+%d",
+             static_cast<int>(zones_.size()), z.w, z.h, z.x, z.y));
+        if (first) {
+            minx = z.x; miny = z.y; maxx = z.x + z.w; maxy = z.y + z.h;
+            first = false;
+        } else {
+            if (z.x < minx)       minx = z.x;
+            if (z.y < miny)       miny = z.y;
+            if (z.x + z.w > maxx) maxx = z.x + z.w;
+            if (z.y + z.h > maxy) maxy = z.y + z.h;
         }
     }
+    if (!zones_.empty()) {
+        x_ = minx; y_ = miny;
+        w_ = maxx - minx;
+        h_ = maxy - miny;
+        LOG((CLOG_DEBUG "ei: capture shape (bounding box) %dx%d+%d+%d", w_, h_, x_, y_));
+    }
+
+    // A ZonesChanged emission (monitor sleep/wake, resolution change, ...)
+    // invalidates every previously set pointer barrier, so they must be
+    // re-applied here or the edges silently stop capturing.
+    update_pointer_barriers();
 }
 
 void
@@ -737,10 +919,34 @@ EiScreen::update_pointer_barriers()
         barriers_kept_.push_back(b);
     };
 
-    if (sides & kLeftMask)   add_barrier(x_,        y_,        x_,        y_ + h_);
-    if (sides & kRightMask)  add_barrier(x_ + w_,   y_,        x_ + w_,   y_ + h_);
-    if (sides & kTopMask)    add_barrier(x_,        y_,        x_ + w_,   y_);
-    if (sides & kBottomMask) add_barrier(x_,        y_ + h_,   x_ + w_,   y_ + h_);
+    // The compositor only accepts barriers that lie exactly on a zone
+    // (monitor) edge, so with multiple monitors one barrier is placed per
+    // zone whose edge sits on the outer boundary of the combined desktop.
+    // A single barrier spanning the bounding box would be rejected outright
+    // whenever two monitors are present -- the pointer would never cross.
+    barrier_side_.clear();
+    auto add_side_barrier = [&](UInt32 side, int x1, int y1, int x2, int y2) {
+        barrier_side_[id] = side;   // record before add_barrier consumes id
+        add_barrier(x1, y1, x2, y2);
+    };
+    std::vector<Zone> zones = zones_;
+    if (zones.empty()) {
+        zones.push_back(Zone{ x_, y_, w_, h_ });
+    }
+    for (const Zone& z : zones) {
+        if ((sides & kLeftMask) && z.x == x_) {
+            add_side_barrier(kLeftMask,   z.x,       z.y,        z.x,        z.y + z.h);
+        }
+        if ((sides & kRightMask) && z.x + z.w == x_ + w_) {
+            add_side_barrier(kRightMask,  z.x + z.w, z.y,        z.x + z.w,  z.y + z.h);
+        }
+        if ((sides & kTopMask) && z.y == y_) {
+            add_side_barrier(kTopMask,    z.x,       z.y,        z.x + z.w,  z.y);
+        }
+        if ((sides & kBottomMask) && z.y + z.h == y_ + h_) {
+            add_side_barrier(kBottomMask, z.x,       z.y + z.h,  z.x + z.w,  z.y + z.h);
+        }
+    }
 
     if (barriers != nullptr) {
         LOG((CLOG_INFO "ei: setting %u pointer barrier(s) for sides=0x%x on zone %dx%d+%d+%d",
@@ -759,13 +965,34 @@ EiScreen::update_pointer_barriers()
 }
 
 void
-EiScreen::on_capture_activated(unsigned int activation_id, int cursor_x, int cursor_y)
+EiScreen::on_capture_activated(unsigned int activation_id, int cursor_x, int cursor_y,
+                               unsigned int barrier_id)
 {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         activation_id_ = activation_id;
         capturing_ = true;
+        presumed_disabled_ = false;   // an activation proves the session is enabled
+        auto it = barrier_side_.find(barrier_id);
+        crossed_side_ = (it != barrier_side_.end()) ? it->second : 0;
     }
+    // fresh capture: drop motion state from the previous activation so the
+    // first event can't produce a bogus jump on the client, and forget any
+    // button whose release we never saw
+    motion_rem_x_ = 0.0;
+    motion_rem_y_ = 0.0;
+    last_abs_x_ = -1.0;
+    last_abs_y_ = -1.0;
+    buttons_down_ = 0;
+    events_since_activation_ = 0;
+
+    // Align our shadowed lock state (Caps/Num/Scroll) with the real session
+    // state before translating any key: toggles made while capture was
+    // inactive are invisible to the xkb_state we feed. Locks that changed on
+    // the server screen must also be pushed to the client (below) -- it never
+    // saw those toggles, and a mismatched CapsLock makes it wrap every letter
+    // in compensating CapsLock/Shift strokes, which breaks IME composition.
+    KeyModifierMask client_resync = key_state_->sync_locked_mods_from_leds();
     // Report the pointer at the edge it actually crossed so the server switches
     // toward the correct neighbour. Prefer the real cursor position from the
     // portal; otherwise aim at the midpoint of the single active edge.
@@ -784,6 +1011,127 @@ EiScreen::on_capture_activated(unsigned int activation_id, int cursor_x, int cur
          activation_id, px, py));
     send_screen_event(events_->forIPrimaryScreen().motionOnPrimary(),
                       IPrimaryScreen::MotionInfo::alloc(px, py));
+
+    // Push server-side lock toggles to the client as synthetic key events.
+    // These are queued AFTER the motion above, so the server has already
+    // switched to the client when they are processed (a refused switch drops
+    // them harmlessly in PrimaryClient::keyDown).
+    if (client_resync != 0) {
+        struct { KeyModifierMask bit; KeyID id; uint32_t keycode; } locks[] = {
+            { KeyModifierCapsLock,   kKeyCapsLock,   KEY_CAPSLOCK },
+            { KeyModifierNumLock,    kKeyNumLock,    KEY_NUMLOCK },
+            { KeyModifierScrollLock, kKeyScrollLock, KEY_SCROLLLOCK },
+        };
+        KeyModifierMask now = key_state_->current_barrier_mask();
+        for (const auto& l : locks) {
+            if ((client_resync & l.bit) == 0) {
+                continue;
+            }
+            LOG((CLOG_INFO "ei: forwarding lock toggle (0x%x) to client",
+                 static_cast<unsigned>(l.bit)));
+            // X11 state semantics: the press carries the state before the
+            // toggle took effect, the release the state after it.
+            KeyModifierMask before = (now & l.bit) ? (now & ~l.bit) : (now | l.bit);
+            KeyButton button = static_cast<KeyButton>(l.keycode);
+            key_state_->sendKeyEvent(getEventTarget(), true,  false, l.id, before, 1, button);
+            key_state_->sendKeyEvent(getEventTarget(), false, false, l.id, now,    1, button);
+        }
+    }
+
+    // Watchdog: the compositor has already frozen local input for us, but the
+    // server may refuse to switch (neighbour client not connected, position
+    // rejected, ...). Nothing else releases the capture in that case, which
+    // would leave the whole machine's input locked. If the server has not
+    // left this screen shortly after the activation, hand input back.
+    ActivationWatch* w = new ActivationWatch{ this, activation_id };
+    GSource* src = g_timeout_source_new(500);
+    g_source_set_callback(src, activation_watchdog_cb, w, nullptr);
+    g_source_attach(src, glib_ctx_);
+    g_source_unref(src);
+
+    // Stall watchdog: when the barrier is crossed during a drag (mouse button
+    // held), the compositor's implicit grab keeps all input events away from
+    // our capture -- both screens appear frozen. Zero events this long after
+    // an activation never happens for a genuine cross (the crossing motion
+    // itself continues), so treat it as a stalled capture and steer back.
+    ActivationWatch* ws = new ActivationWatch{ this, activation_id };
+    GSource* ssrc = g_timeout_source_new(1200);
+    g_source_set_callback(ssrc, activation_stall_cb, ws, nullptr);
+    g_source_attach(ssrc, glib_ctx_);
+    g_source_unref(ssrc);
+}
+
+void
+EiScreen::glib_activation_stall_check(unsigned int activation_id)
+{
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (stopping_.load() || ic_session_ == nullptr) {
+            return;
+        }
+        if (!capturing_ || activation_id_ != activation_id ||
+            events_since_activation_ != 0 || !left_primary_.load()) {
+            return;
+        }
+    }
+    // The server switched to a client but the compositor never delivered a
+    // single event (drag grab). Push the virtual cursor hard toward the edge
+    // we came from so the server switches back to this screen on its own --
+    // that runs the normal enter() path, which releases the capture and lets
+    // the drag continue locally.
+    SInt32 dx = 0, dy = 0;
+    const SInt32 kBig = 100000;
+    switch (crossed_side_) {
+    case kLeftMask:   dx =  kBig; break;   // client is left; go right, home
+    case kRightMask:  dx = -kBig; break;
+    case kTopMask:    dy =  kBig; break;
+    case kBottomMask: dy = -kBig; break;
+    default:          dx = -kBig; break;
+    }
+    LOG((CLOG_WARN "ei: no input events since capture activation (drag in "
+         "progress?); returning to this screen"));
+    send_screen_event(events_->forIPrimaryScreen().motionOnSecondary(),
+                      IPrimaryScreen::MotionInfo::alloc(dx, dy));
+
+    // If the server does not come home (unusual config), free the input anyway.
+    ActivationWatch* w = new ActivationWatch{ this, activation_id };
+    GSource* src = g_timeout_source_new(600);
+    g_source_set_callback(src, activation_hard_release_cb, w, nullptr);
+    g_source_attach(src, glib_ctx_);
+    g_source_unref(src);
+}
+
+void
+EiScreen::glib_activation_hard_release(unsigned int activation_id)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (stopping_.load() || ic_session_ == nullptr) {
+        return;
+    }
+    if (capturing_ && activation_id_ == activation_id && left_primary_.load()) {
+        LOG((CLOG_WARN "ei: stalled capture (id=%u) could not be steered home; "
+             "releasing input", activation_id));
+        xdp_input_capture_session_release(
+            reinterpret_cast<XdpInputCaptureSession*>(ic_session_), activation_id_);
+        capturing_ = false;
+    }
+}
+
+void
+EiScreen::glib_activation_watchdog(unsigned int activation_id)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (stopping_.load() || ic_session_ == nullptr) {
+        return;
+    }
+    if (capturing_ && activation_id_ == activation_id && !left_primary_.load()) {
+        LOG((CLOG_WARN "ei: capture activated (id=%u) but no screen switch followed "
+             "(client disconnected?); releasing input back to this screen",
+             activation_id));
+        xdp_input_capture_session_release(
+            reinterpret_cast<XdpInputCaptureSession*>(ic_session_), activation_id_);
+        capturing_ = false;
+    }
 }
 
 void
@@ -791,7 +1139,133 @@ EiScreen::on_capture_deactivated()
 {
     std::lock_guard<std::mutex> lock(mutex_);
     capturing_ = false;
+    presumed_disabled_ = false;   // a (de)activation proves the session is enabled
+    motion_rem_x_ = 0.0;
+    motion_rem_y_ = 0.0;
+    last_abs_x_ = -1.0;
+    last_abs_y_ = -1.0;
+    // releases we can no longer observe must not leave the server "locked to
+    // screen" forever
+    buttons_down_ = 0;
     LOG((CLOG_DEBUG "ei: capture deactivated"));
+}
+
+void
+EiScreen::on_capture_disabled()
+{
+    if (stopping_.load()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (ic_session_ == nullptr) {
+        return;
+    }
+    LOG((CLOG_WARN "ei: capture session disabled by compositor (screen lock/session "
+         "change?); will re-enable"));
+    capturing_ = false;
+    presumed_disabled_ = true;
+    reenable_attempts_ = 0;
+    if (!reenable_pending_) {
+        reenable_pending_ = true;
+        GSource* src = g_timeout_source_new(1000);
+        g_source_set_callback(src, reenable_capture_timeout_cb, this, nullptr);
+        g_source_attach(src, glib_ctx_);
+        g_source_unref(src);
+    }
+}
+
+void
+EiScreen::glib_reenable_capture()
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    reenable_pending_ = false;
+    if (stopping_.load() || ic_session_ == nullptr || !presumed_disabled_) {
+        return;
+    }
+    // There is no reply that confirms Enable took effect, so keep retrying at a
+    // gentle rate until an activation proves the session is live again (e.g.
+    // Enable is refused for as long as the screen is locked). Capped so a
+    // permanently refusing compositor doesn't get poked forever.
+    if (reenable_attempts_ == 0) {
+        LOG((CLOG_INFO "ei: re-enabling input capture session"));
+    }
+    update_pointer_barriers();
+    xdp_input_capture_session_enable(
+        reinterpret_cast<XdpInputCaptureSession*>(ic_session_));
+    if (++reenable_attempts_ < 720) {   // ~1 hour at 5s
+        reenable_pending_ = true;
+        GSource* src = g_timeout_source_new(5000);
+        g_source_set_callback(src, reenable_capture_timeout_cb, this, nullptr);
+        g_source_attach(src, glib_ctx_);
+        g_source_unref(src);
+    }
+    else {
+        LOG((CLOG_WARN "ei: giving up re-enabling the capture session; restart "
+             "barriers if the pointer no longer crosses"));
+    }
+}
+
+void
+EiScreen::on_capture_session_closed()
+{
+    // check before locking: libportal can emit "closed" synchronously from
+    // xdp_session_close()/unref while our shutdown/restart code holds mutex_
+    if (stopping_.load()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    LOG((CLOG_ERR "ei: InputCapture portal session closed externally; recreating"));
+    session_ready_ = false;
+    capturing_ = false;
+    if (!restart_pending_) {
+        restart_pending_ = true;
+        GSource* src = g_timeout_source_new(2000);
+        g_source_set_callback(src, restart_capture_timeout_cb, this, nullptr);
+        g_source_attach(src, glib_ctx_);
+        g_source_unref(src);
+    }
+}
+
+void
+EiScreen::glib_restart_input_capture()
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    restart_pending_ = false;
+    if (stopping_.load()) {
+        return;
+    }
+    LOG((CLOG_INFO "ei: recreating InputCapture portal session"));
+    if (receiver_source_ != nullptr) {
+        g_source_destroy(static_cast<GSource*>(receiver_source_));
+        g_source_unref(static_cast<GSource*>(receiver_source_));
+        receiver_source_ = nullptr;
+    }
+    if (ei_receiver_ != nullptr) {
+        ei_unref(ei_receiver_);
+        ei_receiver_ = nullptr;
+    }
+    capture_kbd_ = nullptr;
+    for (void* b : barriers_kept_) {
+        g_object_unref(b);
+    }
+    barriers_kept_.clear();
+    if (ic_session_ != nullptr) {
+        // detach our callbacks first: dropping the session may emit "closed"
+        // synchronously, which would re-enter this object while mutex_ is held
+        XdpInputCaptureSession* ic =
+            reinterpret_cast<XdpInputCaptureSession*>(ic_session_);
+        XdpSession* inner = xdp_input_capture_session_get_session(ic);
+        if (inner != nullptr) {
+            g_signal_handlers_disconnect_by_data(inner, this);
+        }
+        g_signal_handlers_disconnect_by_data(ic, this);
+        g_object_unref(ic_session_);
+        ic_session_ = nullptr;
+    }
+    capturing_ = false;
+    presumed_disabled_ = false;
+    session_ready_ = false;
+    start_input_capture();
 }
 
 void
@@ -842,6 +1316,7 @@ EiScreen::handle_receiver_fd()
 
         case EI_EVENT_POINTER_MOTION:
             if (capturing_) {
+                ++events_since_activation_;
                 // accumulate fractional motion so sub-pixel deltas aren't lost
                 motion_rem_x_ += ei_event_pointer_get_dx(e);
                 motion_rem_y_ += ei_event_pointer_get_dy(e);
@@ -858,6 +1333,7 @@ EiScreen::handle_receiver_fd()
 
         case EI_EVENT_POINTER_MOTION_ABSOLUTE:
             if (capturing_) {
+                ++events_since_activation_;
                 double ax = ei_event_pointer_get_absolute_x(e);
                 double ay = ei_event_pointer_get_absolute_y(e);
                 if (last_abs_x_ >= 0.0) {
@@ -875,8 +1351,16 @@ EiScreen::handle_receiver_fd()
 
         case EI_EVENT_BUTTON_BUTTON:
             if (capturing_) {
+                ++events_since_activation_;
                 ButtonID id = evdev_to_button_id(ei_event_button_get_button(e));
                 bool press = ei_event_button_get_is_press(e);
+                // track held buttons so the server won't switch screens
+                // mid-drag (isAnyMouseButtonDown)
+                if (press) {
+                    buttons_down_ |= (1u << id);
+                } else {
+                    buttons_down_ &= ~(1u << id);
+                }
                 send_screen_event(press ? events_->forIPrimaryScreen().buttonDown()
                                         : events_->forIPrimaryScreen().buttonUp(),
                                   IPrimaryScreen::ButtonInfo::alloc(id, 0));
@@ -885,6 +1369,7 @@ EiScreen::handle_receiver_fd()
 
         case EI_EVENT_SCROLL_DISCRETE:
             if (capturing_) {
+                ++events_since_activation_;
                 SInt32 dx = static_cast<SInt32>(ei_event_scroll_get_discrete_dx(e));
                 SInt32 dy = static_cast<SInt32>(ei_event_scroll_get_discrete_dy(e));
                 // libei discrete is 120 per detent; Barrier wheel uses the same.
@@ -911,30 +1396,46 @@ EiScreen::handle_receiver_fd()
 
         case EI_EVENT_KEYBOARD_KEY:
             if (capturing_) {
+                ++events_since_activation_;
                 uint32_t keycode = ei_event_keyboard_get_key(e);
                 bool press = ei_event_keyboard_get_key_is_press(e);
 
-                // Feed the key into the live xkb_state, then read the effective
-                // keysym + modifier mask back out. GNOME's InputCapture does not
-                // emit KEYBOARD_MODIFIERS, so xkb_state (fed by this key stream)
-                // is our source of truth for Shift level, Caps/Num lock and AltGr
-                // -- this is what makes uppercase, Caps Lock and numpad digits
-                // reach the client correctly.
-                key_state_->update_xkb_key(keycode, press);
+                // Report the modifier state from BEFORE this event, matching
+                // X11's `state` field semantics that clients are built for: a
+                // lone modifier press (e.g. the Super/Windows key) must not
+                // already carry its own bit, or the client synthesizes it
+                // wrongly. Translate the keysym before feeding the key too --
+                // the key's own state doesn't affect its translation, but
+                // Shift/Caps/Num from earlier events are already applied.
                 KeyModifierMask mask = key_state_->current_barrier_mask();
+                if (mask == 0) {
+                    // fallback when no xkb_state exists (keymap failed to
+                    // compile): held modifiers tracked by keycode
+                    mask = current_mask_;
+                }
+                KeyID id = key_state_->key_id_for_keycode(keycode);
 
-                // Fallback for the unlikely case the keymap failed to compile and
-                // no xkb_state exists: track held modifiers by keycode.
+                // now feed the key into the live xkb_state for later events.
+                // GNOME's InputCapture emits no KEYBOARD_MODIFIERS, so this
+                // key stream is our source of truth for Shift level, Caps/Num
+                // lock and AltGr.
+                key_state_->update_xkb_key(keycode, press);
                 KeyModifierMask modbit = modifier_bit_for_keycode(keycode);
                 if (modbit != 0) {
                     if (press) current_mask_ |= modbit;
                     else       current_mask_ &= ~modbit;
                 }
-                if (mask == 0) {
-                    mask = current_mask_;
-                }
 
-                KeyID id = key_state_->key_id_for_keycode(keycode);
+                // remember lock toggles: the compositor never sees these
+                // (redirected), so they are replayed locally at enter()
+                if (press) {
+                    switch (keycode) {
+                    case KEY_NUMLOCK:    pending_lock_toggles_ ^= KeyModifierNumLock;    break;
+                    case KEY_CAPSLOCK:   pending_lock_toggles_ ^= KeyModifierCapsLock;   break;
+                    case KEY_SCROLLLOCK: pending_lock_toggles_ ^= KeyModifierScrollLock; break;
+                    default: break;
+                    }
+                }
                 static int s_keylog = 0;
                 if (s_keylog < 60) {
                     LOG((CLOG_INFO "ei: key keycode=%u keyid=0x%x %s mask=0x%x",
@@ -1043,10 +1544,42 @@ void EiScreen::disable() {}
 void
 EiScreen::enter()
 {
+    left_primary_ = false;
     // Control returned to this (server) screen: release the portal capture on
     // the glib worker thread (all libportal calls must run there).
     if (is_primary_ && glib_ctx_ != nullptr) {
         g_main_context_invoke(glib_ctx_, release_capture_idle_cb, this);
+        // replay lock keys typed while captured, shortly after the release
+        // lands (so the fake keys aren't captured and forwarded again)
+        if (pending_lock_toggles_.load() != 0) {
+            GSource* src = g_timeout_source_new(250);
+            g_source_set_callback(src, replay_lock_toggles_cb, this, nullptr);
+            g_source_attach(src, glib_ctx_);
+            g_source_unref(src);
+        }
+    }
+}
+
+void
+EiScreen::glib_replay_lock_toggles()
+{
+    if (stopping_.load()) {
+        return;
+    }
+    {
+        // If the pointer already crossed back to a client, the fake keys
+        // would be captured and forwarded (toggling the client once more).
+        // Keep them pending; the next enter() schedules another replay.
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (capturing_) {
+            return;
+        }
+    }
+    uint32_t locks = pending_lock_toggles_.exchange(0);
+    if (locks != 0) {
+        LOG((CLOG_INFO "ei: replaying lock-key toggles (mask=0x%x) into the "
+             "local session", locks));
+        key_state_->replay_lock_toggles(static_cast<KeyModifierMask>(locks));
     }
 }
 
@@ -1054,6 +1587,7 @@ void
 EiScreen::glib_release_capture()
 {
     std::lock_guard<std::mutex> lock(mutex_);
+    buttons_down_ = 0;
     if (ic_session_ != nullptr && capturing_) {
         xdp_input_capture_session_release(
             reinterpret_cast<XdpInputCaptureSession*>(ic_session_), activation_id_);
@@ -1065,7 +1599,9 @@ bool
 EiScreen::leave()
 {
     // Going to a secondary screen. For the client this stops nothing; for the
-    // server the portal capture is already active from the barrier hit.
+    // server the portal capture is already active from the barrier hit. Record
+    // the switch so the activation watchdog knows the capture is legitimate.
+    left_primary_ = true;
     return true;
 }
 
@@ -1082,39 +1618,19 @@ EiScreen::getClipboard(ClipboardID id, IClipboard* clipboard) const
     if (id != kClipboardClipboard || !wl_clipboard_ok_ || clipboard == nullptr) {
         return false;
     }
-    // wl-paste serves each MIME type independently, so we can populate every
-    // format Barrier understands (text, HTML and image) from the local
-    // clipboard in one pass.
-    std::string types = wl_list_types();
-    clipboard->open(0);
-    clipboard->empty();
-
-    // image: image/bmp is used directly; image/png (e.g. screenshots) is
-    // converted to a BMP DIB.
+    // Clipboard acquisition and image conversion run on a worker.  This method
+    // is called on Barrier's event loop while switching screens, so invoking
+    // wl-paste/ffmpeg here can starve the remote client's heartbeat watchdog.
+    std::string data;
     {
-        std::string dib = clipboard_image_as_dib(types);
-        if (!dib.empty()) {
-            clipboard->add(IClipboard::kBitmap, dib);
-        }
+        std::lock_guard<std::mutex> lock(clip_mutex_);
+        data = clip_marshaled_;
     }
-
-    if (types_have(types, "text/html")) {
-        std::string html = wl_paste_type("text/html");
-        if (!html.empty()) {
-            clipboard->add(IClipboard::kHTML, html);
-        }
+    if (data.empty()) {
+        LOG((CLOG_DEBUG "ei: prepared clipboard data is not available yet"));
+        return false;
     }
-
-    // plain text (only when actually offered, so HTML-only content does not
-    // leak markup into the text format).
-    if (types_have(types, "text/plain") || types.empty()) {
-        std::string text = wl_paste(false);
-        if (!text.empty()) {
-            clipboard->add(IClipboard::kText, text);
-        }
-    }
-
-    clipboard->close();
+    IClipboard::unmarshall(clipboard, data, 0);
     return true;
 }
 
@@ -1158,7 +1674,22 @@ void   EiScreen::unregisterHotKey(UInt32) {}
 void   EiScreen::fakeInputBegin() {}
 void   EiScreen::fakeInputEnd() {}
 SInt32 EiScreen::getJumpZoneSize() const { return 1; }
-bool   EiScreen::isAnyMouseButtonDown(UInt32&) const { return false; }
+
+bool
+EiScreen::isAnyMouseButtonDown(UInt32& buttonID) const
+{
+    uint32_t held = buttons_down_.load();
+    if (held == 0) {
+        return false;
+    }
+    for (UInt32 b = 0; b < 32; ++b) {
+        if ((held & (1u << b)) != 0) {
+            buttonID = b;
+            break;
+        }
+    }
+    return true;
+}
 void   EiScreen::getCursorCenter(SInt32& x, SInt32& y) const { x = x_ + w_ / 2; y = y_ + h_ / 2; }
 
 //
@@ -1173,6 +1704,30 @@ EiScreen::setClipboard(ClipboardID id, const IClipboard* clipboard)
         return false;
     }
 
+    std::string data;
+    if (clipboard != nullptr) {
+        data = IClipboard::marshall(clipboard);
+    } else {
+        Clipboard empty;
+        data = empty.marshall();
+    }
+    {
+        std::lock_guard<std::mutex> lock(clip_prepare_mutex_);
+        // Only the newest remote clipboard matters if updates arrive faster
+        // than an image can be converted.
+        clip_apply_marshaled_ = data;
+        clip_apply_requested_ = true;
+    }
+    clip_prepare_cv_.notify_one();
+    return true;
+}
+
+void
+EiScreen::apply_remote_clipboard(const std::string& data)
+{
+    Clipboard clipboard;
+    IClipboard::unmarshall(&clipboard, data, 0);
+
     // wl-copy can only advertise a single payload per invocation, so pick the
     // richest representation available: image > HTML > text. The change-
     // detection thread uses the same priority, so the signature we record below
@@ -1181,9 +1736,9 @@ EiScreen::setClipboard(ClipboardID id, const IClipboard* clipboard)
     std::string payload;
     const char* mime = nullptr;   // nullptr => plain text via wl_copy()
 
-    if (clipboard != nullptr && clipboard->open(0)) {
-        if (clipboard->has(IClipboard::kBitmap)) {
-            std::string bmp = dib_to_bmp(clipboard->get(IClipboard::kBitmap));
+    if (clipboard.open(0)) {
+        if (clipboard.has(IClipboard::kBitmap)) {
+            std::string bmp = dib_to_bmp(clipboard.get(IClipboard::kBitmap));
             if (!bmp.empty()) {
                 // Linux apps overwhelmingly expect image/png for paste, so
                 // offer PNG when we can convert; otherwise fall back to BMP.
@@ -1199,16 +1754,16 @@ EiScreen::setClipboard(ClipboardID id, const IClipboard* clipboard)
             }
         }
         if (mime == nullptr && kind != "image" &&
-            clipboard->has(IClipboard::kHTML)) {
-            payload = clipboard->get(IClipboard::kHTML);
+            clipboard.has(IClipboard::kHTML)) {
+            payload = clipboard.get(IClipboard::kHTML);
             mime = "text/html";
             kind = "html";
         }
         if (mime == nullptr && kind == "text" &&
-            clipboard->has(IClipboard::kText)) {
-            payload = clipboard->get(IClipboard::kText);
+            clipboard.has(IClipboard::kText)) {
+            payload = clipboard.get(IClipboard::kText);
         }
-        clipboard->close();
+        clipboard.close();
     }
 
     {
@@ -1218,6 +1773,7 @@ EiScreen::setClipboard(ClipboardID id, const IClipboard* clipboard)
         std::string sig = clip_sig(kind.c_str(), payload);
         clip_last_set_ = sig;
         clip_last_seen_ = sig;
+        clip_marshaled_ = data;
     }
     LOG((CLOG_INFO "ei: set local clipboard from remote (%s, %zu bytes)",
          kind.c_str(), payload.size()));
@@ -1226,28 +1782,155 @@ EiScreen::setClipboard(ClipboardID id, const IClipboard* clipboard)
     } else {
         wl_copy_type(mime, payload);
     }
-    return true;
 }
 
-void EiScreen::checkClipboards() {}
+void
+EiScreen::checkClipboards()
+{
+    // Called by Screen::leave() just before control switches away from this
+    // screen. On GNOME wl-clipboard's watch mode is unavailable (no
+    // data-control protocol), so this lazy check is the reliable way to
+    // notice local copies. Never read or convert the clipboard here: this is
+    // Barrier's event-loop thread, and a slow image owner would also prevent
+    // heartbeat and disconnect processing. The worker publishes the prepared
+    // clipboard when it is ready, even if the switch has already completed.
+    {
+        std::lock_guard<std::mutex> lock(clip_prepare_mutex_);
+        clip_prepare_requested_ = true;
+    }
+    clip_prepare_cv_.notify_one();
+}
 void EiScreen::openScreensaver(bool) {}
 void EiScreen::closeScreensaver() {}
 void EiScreen::screensaver(bool) {}
 void EiScreen::resetOptions() {}
 void EiScreen::setOptions(const OptionsList&) {}
-void EiScreen::setSequenceNumber(UInt32 seqNum) { seq_num_ = seqNum; }
+void EiScreen::setSequenceNumber(UInt32 seqNum) { seq_num_.store(seqNum); }
 
 void
-EiScreen::sendClipboardEvent(Event::Type type, ClipboardID id)
+EiScreen::check_local_clipboard()
 {
+    if (!wl_clipboard_ok_) {
+        return;
+    }
+    // Signature the richest representation we can actually forward (same
+    // image > HTML > text priority as setClipboard) so genuine local changes
+    // are detected while our own writes are not echoed back to the client.
+    std::string types;
+    if (!wl_list_types(types)) {
+        LOG((CLOG_DEBUG "ei: clipboard unreachable (drag in progress?); "
+             "skipping change check"));
+        return;
+    }
+    std::string kind;
+    std::string payload;
+    // Sign the raw bytes of the primary representation. The image priority
+    // (png before bmp) matches what setClipboard offers, so our own writes
+    // produce a matching signature and are not echoed back.
+    if (types_have(types, "image/png")) {
+        kind = "image";
+        payload = wl_paste_type("image/png");
+    } else if (types_have(types, "image/bmp")) {
+        kind = "image";
+        payload = wl_paste_type("image/bmp");
+    } else if (types_have(types, "text/html")) {
+        kind = "html";
+        payload = wl_paste_type("text/html");
+    } else {
+        kind = "text";
+        payload = wl_paste(false);
+    }
+    const std::string sig = clip_sig(kind.c_str(), payload);
+    {
+        std::lock_guard<std::mutex> lock(clip_mutex_);
+        if (sig == clip_last_seen_) {
+            return;
+        }
+        clip_last_seen_ = sig;
+        if (sig == clip_last_set_ || payload.empty()) {
+            return;
+        }
+    }
+
+    // Build the complete Barrier clipboard on this worker thread. In
+    // particular, PNG-to-DIB conversion may invoke external codecs and must
+    // never run on the event loop that services heartbeats and input capture.
+    Clipboard prepared;
+    prepared.open(0);
+    prepared.empty();
+    if (kind == "image") {
+        std::string dib;
+        if (types_have(types, "image/png")) {
+            dib = bmp_to_dib(convert_image(payload, "png", "bmp"));
+        } else {
+            dib = bmp_to_dib(payload);
+        }
+        if (dib.empty()) {
+            prepared.close();
+            LOG((CLOG_WARN "ei: could not convert local clipboard image (%zu bytes)",
+                 payload.size()));
+            return;
+        }
+        prepared.add(IClipboard::kBitmap, dib);
+    } else if (kind == "html") {
+        prepared.add(IClipboard::kHTML, payload);
+    } else {
+        prepared.add(IClipboard::kText, payload);
+    }
+    prepared.close();
+    const std::string marshalled = prepared.marshall();
+
+    {
+        std::lock_guard<std::mutex> lock(clip_mutex_);
+        // A remote clipboard may have replaced this selection while image
+        // conversion was running. Do not publish the stale local snapshot.
+        if (clip_last_seen_ != sig) {
+            return;
+        }
+        clip_marshaled_ = marshalled;
+    }
+
+    LOG((CLOG_INFO "ei: local clipboard prepared (%s, %zu raw bytes, %zu wire bytes)",
+         kind.c_str(), payload.size(), marshalled.size()));
     IScreen::ClipboardInfo* info =
         static_cast<IScreen::ClipboardInfo*>(malloc(sizeof(IScreen::ClipboardInfo)));
     if (info == nullptr) {
         return;
     }
-    info->m_id = id;
-    info->m_sequenceNumber = seq_num_;
-    send_screen_event(type, info);
+    info->m_id = kClipboardClipboard;
+    info->m_sequenceNumber = seq_num_.load();
+    events_->addEvent(Event(events_->forClipboard().clipboardGrabbed(),
+                            getEventTarget(), info));
+}
+
+void
+EiScreen::clipboard_prepare_func()
+{
+    while (clip_running_.load()) {
+        std::unique_lock<std::mutex> lock(clip_prepare_mutex_);
+        clip_prepare_cv_.wait(lock, [this]() {
+            return !clip_running_.load() || clip_apply_requested_ ||
+                   clip_prepare_requested_;
+        });
+        if (!clip_running_.load()) {
+            break;
+        }
+        const bool apply = clip_apply_requested_;
+        const bool prepare = clip_prepare_requested_;
+        std::string apply_data;
+        if (apply) {
+            apply_data.swap(clip_apply_marshaled_);
+        }
+        clip_apply_requested_ = false;
+        clip_prepare_requested_ = false;
+        lock.unlock();
+        if (apply) {
+            apply_remote_clipboard(apply_data);
+        }
+        if (prepare) {
+            check_local_clipboard();
+        }
+    }
 }
 
 void
@@ -1256,72 +1939,67 @@ EiScreen::clipboard_poll_func()
     // Use `wl-paste --watch` (one long-lived process that emits a line only
     // when the CLIPBOARD selection changes) instead of polling, so we don't
     // spawn a wl-paste process on a timer (which flickers clipboard-access
-    // indicators in the UI).
-    int fds[2];
-    if (pipe(fds) != 0) {
-        return;
-    }
-    pid_t pid = fork();
-    if (pid == 0) {
-        // child: wl-paste --watch echo  -> prints a line on each change
-        dup2(fds[1], STDOUT_FILENO);
-        close(fds[0]);
+    // indicators in the UI). The watcher process can die (compositor hiccup,
+    // session change, ...); restart it, or local copies silently stop
+    // reaching the client from then on. Note that watch mode needs a
+    // data-control protocol the compositor may not offer at all (GNOME):
+    // in that case give up quickly -- checkClipboards() picks up local
+    // copies when the pointer leaves this screen instead.
+    int consecutive_failures = 0;
+    while (clip_running_.load()) {
+        int fds[2];
+        if (pipe(fds) != 0) {
+            return;
+        }
+        pid_t pid = fork();
+        if (pid == 0) {
+            // child: wl-paste --watch echo  -> prints a line on each change
+            dup2(fds[1], STDOUT_FILENO);
+            close(fds[0]);
+            close(fds[1]);
+            execlp("wl-paste", "wl-paste", "--watch", "echo", "changed",
+                   static_cast<char*>(nullptr));
+            _exit(127);
+        }
         close(fds[1]);
-        execlp("wl-paste", "wl-paste", "--watch", "echo", "changed",
-               static_cast<char*>(nullptr));
-        _exit(127);
-    }
-    close(fds[1]);
-    if (pid < 0) {
-        close(fds[0]);
-        return;
-    }
-    clip_watch_pid_ = pid;
+        if (pid < 0) {
+            close(fds[0]);
+            return;
+        }
+        clip_watch_pid_ = pid;
 
-    FILE* f = fdopen(fds[0], "r");
-    char line[64];
-    while (clip_running_.load() && f != nullptr && fgets(line, sizeof(line), f) != nullptr) {
-        // The clipboard changed. Signature the richest representation we can
-        // actually forward (same image > HTML > text priority as setClipboard)
-        // so genuine local changes are detected while our own writes are not
-        // echoed back to the client.
-        std::string types = wl_list_types();
-        std::string kind;
-        std::string payload;
-        // Sign the raw bytes of the primary representation. The image priority
-        // (png before bmp) matches what setClipboard offers, so our own writes
-        // produce a matching signature and are not echoed back.
-        if (types_have(types, "image/png")) {
-            kind = "image";
-            payload = wl_paste_type("image/png");
-        } else if (types_have(types, "image/bmp")) {
-            kind = "image";
-            payload = wl_paste_type("image/bmp");
-        } else if (types_have(types, "text/html")) {
-            kind = "html";
-            payload = wl_paste_type("text/html");
-        } else {
-            kind = "text";
-            payload = wl_paste(false);
-        }
-        std::string sig = clip_sig(kind.c_str(), payload);
-        bool changed = false;
-        {
-            std::lock_guard<std::mutex> lock(clip_mutex_);
-            if (sig != clip_last_seen_) {
-                clip_last_seen_ = sig;
-                if (sig != clip_last_set_ && !payload.empty()) {
-                    changed = true;
-                }
+        FILE* f = fdopen(fds[0], "r");
+        bool got_line = false;
+        char line[64];
+        while (clip_running_.load() && f != nullptr && fgets(line, sizeof(line), f) != nullptr) {
+            got_line = true;
+            {
+                std::lock_guard<std::mutex> lock(clip_prepare_mutex_);
+                clip_prepare_requested_ = true;
             }
+            clip_prepare_cv_.notify_one();
         }
-        if (changed) {
-            sendClipboardEvent(events_->forClipboard().clipboardGrabbed(),
-                               kClipboardClipboard);
+        if (f != nullptr) {
+            fclose(f);
+        } else {
+            close(fds[0]);
         }
-    }
-    if (f != nullptr) {
-        fclose(f);
+        waitpid(pid, nullptr, 0);   // reap the dead watcher
+        clip_watch_pid_ = -1;
+        if (!clip_running_.load()) {
+            break;
+        }
+        consecutive_failures = got_line ? 0 : consecutive_failures + 1;
+        if (consecutive_failures >= 3) {
+            LOG((CLOG_NOTE "ei: this compositor does not support wl-paste --watch; "
+                 "clipboard changes are detected when the pointer leaves this "
+                 "screen instead"));
+            break;
+        }
+        LOG((CLOG_DEBUG "ei: clipboard watcher exited; restarting"));
+        for (int i = 0; i < 20 && clip_running_.load(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
     }
 }
 bool EiScreen::isPrimary() const { return is_primary_; }

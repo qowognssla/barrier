@@ -112,6 +112,7 @@ ArchNetworkBSD::newSocket(EAddressFamily family, ESocketType type)
         throwError(errno);
     }
     try {
+        setCloseOnExec(fd);
         setBlockingOnSocket(fd, false);
         if (family == kINET6) {
             int flag = 0;
@@ -244,6 +245,7 @@ ArchNetworkBSD::acceptSocket(ArchSocket s, ArchNetAddress* addr)
     }
 
     try {
+        setCloseOnExec(fd);
         setBlockingOnSocket(fd, false);
     }
     catch (...) {
@@ -560,6 +562,17 @@ ArchNetworkBSD::throwErrorOnSocket(ArchSocket s)
     // throw if there's an error
     if (err != 0) {
         throwError(err);
+    }
+}
+
+void
+ArchNetworkBSD::setCloseOnExec(int fd)
+{
+    assert(fd != -1);
+
+    int flags = fcntl(fd, F_GETFD, 0);
+    if (flags == -1 || fcntl(fd, F_SETFD, flags | FD_CLOEXEC) == -1) {
+        throwError(errno);
     }
 }
 

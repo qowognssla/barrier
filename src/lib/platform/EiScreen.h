@@ -20,10 +20,13 @@
 #include "barrier/PlatformScreen.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 // opaque libportal / glib / libei types (real definitions pulled into the .cpp)
 struct _XdpPortal;
@@ -100,13 +103,24 @@ public:
     // primary/capture (InputCapture portal) callbacks, run on the glib thread
     void                on_capture_session_created(struct _XdpInputCaptureSession* session);
     void                on_capture_zones_changed();
-    void                on_capture_activated(unsigned int activation_id, int cursor_x, int cursor_y);
+    void                on_capture_activated(unsigned int activation_id, int cursor_x, int cursor_y,
+                                             unsigned int barrier_id);
     void                on_capture_deactivated();
+    void                on_capture_disabled();
+    void                on_capture_session_closed();
+    void                on_rd_session_closed();
     void                handle_receiver_fd();   // libei receiver readable
     // run on the glib worker thread (scheduled from the main thread) so all
     // libportal calls happen on the thread that owns the portal objects
     void                glib_update_barriers();
     void                glib_release_capture();
+    void                glib_activation_watchdog(unsigned int activation_id);
+    void                glib_activation_stall_check(unsigned int activation_id);
+    void                glib_activation_hard_release(unsigned int activation_id);
+    void                glib_replay_lock_toggles();
+    void                glib_reenable_capture();
+    void                glib_restart_input_capture();
+    void                glib_restart_remote_desktop();
 
 protected:
     // IPlatformScreen overrides
@@ -122,7 +136,6 @@ private:
     void                start_input_capture();     // server, on glib thread
     void                update_pointer_barriers(); // server, on glib thread
     void                send_screen_event(Event::Type type, void* data);
-    void                sendClipboardEvent(Event::Type type, ClipboardID id);
 
 private:
     IEventQueue*        events_;
@@ -148,27 +161,69 @@ private:
     // libei; the clipboard is read/written with wl-paste/wl-copy, which GNOME
     // bridges to both native Wayland apps and XWayland.
     void                clipboard_poll_func();
+    void                clipboard_prepare_func();
+    void                check_local_clipboard();
+    void                apply_remote_clipboard(const std::string& data);
     std::thread         clip_thread_;
+    std::thread         clip_prepare_thread_;
     std::atomic<bool>   clip_running_{false};
-    int                 clip_watch_pid_ = -1;   // wl-paste --watch child
+    std::atomic<int>    clip_watch_pid_{-1};   // wl-paste --watch child
     bool                wl_clipboard_ok_ = false;
     mutable std::mutex  clip_mutex_;
     std::string         clip_last_seen_;
     std::string         clip_last_set_;
-    UInt32              seq_num_ = 0;
+    std::string         clip_marshaled_;
+    std::mutex          clip_prepare_mutex_;
+    std::condition_variable clip_prepare_cv_;
+    bool                clip_prepare_requested_ = false;
+    bool                clip_apply_requested_ = false;
+    std::string         clip_apply_marshaled_;
+    std::atomic<UInt32> seq_num_{0};
 
     // primary/capture (InputCapture) state, touched on the glib thread
     struct _XdpInputCaptureSession* ic_session_ = nullptr;
     struct ei*          ei_receiver_ = nullptr;
+    void*               receiver_source_ = nullptr;   // GSource* watching the libei fd
     ei_device*          capture_kbd_ = nullptr;
     unsigned int        capture_zone_set_ = 0;
     unsigned int        activation_id_ = 0;
     bool                capturing_ = false;
+    bool                restart_pending_ = false;     // portal-session restart scheduled
+    bool                presumed_disabled_ = false;   // compositor sent "disabled"
+    bool                reenable_pending_ = false;    // re-enable retry scheduled
+    int                 reenable_attempts_ = 0;
     KeyModifierMask     current_mask_ = 0;   // live modifier state from libei
     std::atomic<UInt32> active_sides_{0};
+    // set by leave()/enter() on the main thread; read by the activation
+    // watchdog on the glib thread to detect "capture activated but the server
+    // never switched screens" (which must release the capture or all local
+    // input stays frozen)
+    std::atomic<bool>   left_primary_{false};
     // pointer-barrier objects we created: set_pointer_barriers() takes the GList
     // container but not the elements, so we retain and free these ourselves.
     std::vector<void*>  barriers_kept_;
+    // which screen edge each barrier id sits on (kLeftMask etc.)
+    std::map<unsigned int, UInt32> barrier_side_;
+
+    // all capture zones (one per monitor), global compositor coordinates;
+    // x_/y_/w_/h_ hold their bounding box
+    struct Zone { SInt32 x, y, w, h; };
+    std::vector<Zone>   zones_;
+
+    // mouse buttons currently held on the captured (physical) input; only
+    // visible while a capture is active. Consulted by isAnyMouseButtonDown()
+    // so the server refuses to switch screens mid-drag (X11 parity).
+    std::atomic<uint32_t> buttons_down_{0};
+    // input events received since the current activation (glib thread only);
+    // zero after >1s means the compositor is withholding events (e.g. an
+    // implicit drag grab) and the capture must be abandoned
+    int                 events_since_activation_ = 0;
+    // edge crossed by the current activation (kLeftMask etc.)
+    UInt32              crossed_side_ = 0;
+    // lock keys (Caps/Num/Scroll, as Barrier modifier bits) toggled while
+    // captured; replayed into the local session after returning home, since
+    // the compositor never processed those redirected key presses
+    std::atomic<uint32_t> pending_lock_toggles_{0};
 
     // shadow cursor position used for relative-motion injection
     mutable SInt32      cursor_x_ = 0;

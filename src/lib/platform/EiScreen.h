@@ -113,6 +113,8 @@ public:
     // run on the glib worker thread (scheduled from the main thread) so all
     // libportal calls happen on the thread that owns the portal objects
     void                glib_update_barriers();
+    void                glib_apply_barriers();
+    void                on_barriers_set(unsigned int rejected);
     void                glib_release_capture();
     void                glib_activation_watchdog(unsigned int activation_id);
     void                glib_activation_stall_check(unsigned int activation_id);
@@ -135,6 +137,8 @@ private:
     void                start_remote_desktop();   // client, on glib thread
     void                start_input_capture();     // server, on glib thread
     void                update_pointer_barriers(); // server, on glib thread
+    void                apply_barriers_locked();   // caller holds mutex_
+    void                finish_enable_locked();    // caller holds mutex_
     void                send_screen_event(Event::Type type, void* data);
 
 private:
@@ -188,6 +192,13 @@ private:
     unsigned int        capture_zone_set_ = 0;
     unsigned int        activation_id_ = 0;
     bool                capturing_ = false;
+    bool                session_enabled_ = false;     // capture session Enable()d
+    bool                barriers_dirty_ = false;      // re-apply deferred (was capturing)
+    int                 self_disable_count_ = 0;      // Disable()s we issued ourselves
+    bool                enable_after_set_ = false;    // Enable() once barriers applied
+    int                 barrier_retry_count_ = 0;
+    std::string         barriers_applied_sig_;        // last successfully applied set
+    std::string         barriers_pending_sig_;        // set currently in flight
     bool                restart_pending_ = false;     // portal-session restart scheduled
     bool                presumed_disabled_ = false;   // compositor sent "disabled"
     bool                reenable_pending_ = false;    // re-enable retry scheduled

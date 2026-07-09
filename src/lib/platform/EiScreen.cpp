@@ -384,20 +384,29 @@ void ic_activated_cb(XdpInputCaptureSession*, guint activation_id, GVariant* opt
         activation_id, static_cast<int>(cx), static_cast<int>(cy), barrier_id);
 }
 
-void ic_barriers_set_cb(GObject* source, GAsyncResult* res, gpointer)
+void ic_barriers_set_cb(GObject* source, GAsyncResult* res, gpointer data)
 {
     GError* err = nullptr;
     GList* failed = xdp_input_capture_session_set_pointer_barriers_finish(
         reinterpret_cast<XdpInputCaptureSession*>(source), res, &err);
+    unsigned int rejected = 0;
     if (err != nullptr) {
         LOG((CLOG_WARN "ei: set pointer barriers error: %s", err->message));
         g_error_free(err);
+        rejected = 1;   // count the whole call as failed so it is retried
     }
-    LOG((CLOG_INFO "ei: pointer barriers applied (%u rejected)",
-         failed != nullptr ? g_list_length(failed) : 0u));
     if (failed != nullptr) {
+        rejected = g_list_length(failed);
         g_list_free(failed);
     }
+    LOG((CLOG_INFO "ei: pointer barriers applied (%u rejected)", rejected));
+    static_cast<EiScreen*>(data)->on_barriers_set(rejected);
+}
+
+gboolean apply_barriers_timeout_cb(gpointer data)
+{
+    static_cast<EiScreen*>(data)->glib_apply_barriers();
+    return G_SOURCE_REMOVE;
 }
 
 void ic_deactivated_cb(XdpInputCaptureSession*, guint, GVariant*, gpointer data)
@@ -792,6 +801,7 @@ EiScreen::on_capture_session_created(struct _XdpInputCaptureSession* session)
     {
         std::lock_guard<std::mutex> lock(mutex_);
         ic_session_ = session;
+        enable_after_set_ = true;   // Enable() fires once the barriers are in
     }
     XdpInputCaptureSession* ic = reinterpret_cast<XdpInputCaptureSession*>(session);
 
@@ -834,7 +844,8 @@ EiScreen::on_capture_session_created(struct _XdpInputCaptureSession* session)
     g_source_attach(rsrc, glib_ctx_);
     receiver_source_ = rsrc;   // keep the ref; destroyed on restart/shutdown
 
-    xdp_input_capture_session_enable(ic);
+    // NOTE: Enable() is issued by on_barriers_set() after the barrier set
+    // completes -- the portal rejects SetPointerBarriers on an enabled session.
     session_ready_ = true;
     LOG((CLOG_INFO "ei: InputCapture portal session active; ready to capture input"));
 
@@ -895,6 +906,113 @@ EiScreen::update_pointer_barriers()
 {
     if (ic_session_ == nullptr) return;
 
+    // Skip when the desired barrier set is already applied: the server calls
+    // reconfigure() on every client (re)connect with unchanged sides, and
+    // re-applying needlessly would bounce the session through Disable/Enable.
+    std::ostringstream sig;
+    sig << active_sides_.load();
+    for (const Zone& z : zones_) {
+        sig << ',' << z.x << ':' << z.y << ':' << z.w << ':' << z.h;
+    }
+    if (sig.str() == barriers_applied_sig_) {
+        LOG((CLOG_DEBUG "ei: pointer barriers already up to date"));
+        return;
+    }
+
+    // While a capture is active, disabling the session would yank control
+    // away from the user mid-crossing; re-apply once it deactivates.
+    if (capturing_) {
+        barriers_dirty_ = true;
+        return;
+    }
+
+    barrier_retry_count_ = 0;
+    if (session_enabled_) {
+        // The portal REJECTS SetPointerBarriers on an enabled session
+        // ("AccessDenied: Session already enabled"). Disable is fire-and-forget
+        // and the portal frontend handles calls concurrently, so apply the new
+        // barriers only after a grace period and re-enable from the
+        // set-completion callback -- issuing Disable/Set/Enable back to back
+        // races and can leave the session disabled with stale barriers.
+        ++self_disable_count_;   // ignore the resulting "disabled" signal
+        xdp_input_capture_session_disable(
+            reinterpret_cast<XdpInputCaptureSession*>(ic_session_));
+        session_enabled_ = false;
+        enable_after_set_ = true;
+        GSource* src = g_timeout_source_new(250);
+        g_source_set_callback(src, apply_barriers_timeout_cb, this, nullptr);
+        g_source_attach(src, glib_ctx_);
+        g_source_unref(src);
+        return;
+    }
+
+    apply_barriers_locked();
+}
+
+void
+EiScreen::glib_apply_barriers()
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (stopping_.load()) {
+        return;
+    }
+    apply_barriers_locked();
+}
+
+void
+EiScreen::finish_enable_locked()
+{
+    if (enable_after_set_ && ic_session_ != nullptr) {
+        enable_after_set_ = false;
+        xdp_input_capture_session_enable(
+            reinterpret_cast<XdpInputCaptureSession*>(ic_session_));
+        session_enabled_ = true;
+        LOG((CLOG_DEBUG "ei: capture session enabled"));
+    }
+}
+
+void
+EiScreen::on_barriers_set(unsigned int rejected)
+{
+    if (stopping_.load()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (ic_session_ == nullptr) {
+        return;
+    }
+    if (rejected > 0 && barrier_retry_count_ < 3) {
+        // Usually a Disable/Set race inside the portal; try again while
+        // (still) disabled.
+        ++barrier_retry_count_;
+        LOG((CLOG_WARN "ei: pointer barriers rejected; retrying (%d/3)",
+             barrier_retry_count_));
+        if (session_enabled_) {
+            ++self_disable_count_;
+            xdp_input_capture_session_disable(
+                reinterpret_cast<XdpInputCaptureSession*>(ic_session_));
+            session_enabled_ = false;
+        }
+        enable_after_set_ = true;
+        GSource* src = g_timeout_source_new(300);
+        g_source_set_callback(src, apply_barriers_timeout_cb, this, nullptr);
+        g_source_attach(src, glib_ctx_);
+        g_source_unref(src);
+        return;
+    }
+    if (rejected > 0) {
+        LOG((CLOG_ERR "ei: pointer barriers still rejected after retries; "
+             "the pointer may not cross on some edges"));
+    }
+    barriers_applied_sig_ = barriers_pending_sig_;
+    finish_enable_locked();
+}
+
+void
+EiScreen::apply_barriers_locked()
+{
+    if (ic_session_ == nullptr) return;
+
     // Release the barrier objects created for the previous call. libportal takes
     // the GList container (transfer-container) but not the elements, so we own
     // and must keep the elements alive until we replace them / shut down.
@@ -948,6 +1066,14 @@ EiScreen::update_pointer_barriers()
         }
     }
 
+    // remember what this set corresponds to; committed on success
+    std::ostringstream sig;
+    sig << sides;
+    for (const Zone& z : zones_) {
+        sig << ',' << z.x << ':' << z.y << ':' << z.w << ':' << z.h;
+    }
+    barriers_pending_sig_ = sig.str();
+
     if (barriers != nullptr) {
         LOG((CLOG_INFO "ei: setting %u pointer barrier(s) for sides=0x%x on zone %dx%d+%d+%d",
              g_list_length(barriers), sides, w_, h_, x_, y_));
@@ -961,6 +1087,8 @@ EiScreen::update_pointer_barriers()
     else {
         LOG((CLOG_WARN "ei: no pointer barriers to set (sides=0x%x); is a neighbour "
              "screen configured next to this one?", sides));
+        barriers_applied_sig_ = barriers_pending_sig_;
+        finish_enable_locked();
     }
 }
 
@@ -1148,6 +1276,10 @@ EiScreen::on_capture_deactivated()
     // screen" forever
     buttons_down_ = 0;
     LOG((CLOG_DEBUG "ei: capture deactivated"));
+    if (barriers_dirty_) {
+        barriers_dirty_ = false;
+        update_pointer_barriers();   // deferred re-apply from mid-capture
+    }
 }
 
 void
@@ -1160,9 +1292,17 @@ EiScreen::on_capture_disabled()
     if (ic_session_ == nullptr) {
         return;
     }
+    if (self_disable_count_ > 0) {
+        // echo of a Disable we issued while re-applying barriers; state is
+        // already managed by that path
+        --self_disable_count_;
+        LOG((CLOG_DEBUG "ei: ignoring self-inflicted capture disable"));
+        return;
+    }
     LOG((CLOG_WARN "ei: capture session disabled by compositor (screen lock/session "
          "change?); will re-enable"));
     capturing_ = false;
+    session_enabled_ = false;
     presumed_disabled_ = true;
     reenable_attempts_ = 0;
     if (!reenable_pending_) {
@@ -1189,9 +1329,10 @@ EiScreen::glib_reenable_capture()
     if (reenable_attempts_ == 0) {
         LOG((CLOG_INFO "ei: re-enabling input capture session"));
     }
+    // force a fresh apply; Enable() follows from on_barriers_set()
+    barriers_applied_sig_.clear();
+    enable_after_set_ = true;
     update_pointer_barriers();
-    xdp_input_capture_session_enable(
-        reinterpret_cast<XdpInputCaptureSession*>(ic_session_));
     if (++reenable_attempts_ < 720) {   // ~1 hour at 5s
         reenable_pending_ = true;
         GSource* src = g_timeout_source_new(5000);
@@ -1263,6 +1404,12 @@ EiScreen::glib_restart_input_capture()
         ic_session_ = nullptr;
     }
     capturing_ = false;
+    session_enabled_ = false;
+    barriers_dirty_ = false;
+    enable_after_set_ = false;
+    barrier_retry_count_ = 0;
+    barriers_applied_sig_.clear();
+    barriers_pending_sig_.clear();
     presumed_disabled_ = false;
     session_ready_ = false;
     start_input_capture();
@@ -1593,6 +1740,10 @@ EiScreen::glib_release_capture()
             reinterpret_cast<XdpInputCaptureSession*>(ic_session_), activation_id_);
         capturing_ = false;
     }
+    if (barriers_dirty_) {
+        barriers_dirty_ = false;
+        update_pointer_barriers();   // deferred re-apply from mid-capture
+    }
 }
 
 bool
@@ -1702,6 +1853,14 @@ EiScreen::setClipboard(ClipboardID id, const IClipboard* clipboard)
     // Only the CLIPBOARD selection is synced (see getClipboard).
     if (id != kClipboardClipboard || !wl_clipboard_ok_) {
         return false;
+    }
+
+    // While LEAVING this (server) screen, Server::switchScreen echoes the
+    // clipboard we just provided straight back at us. Re-encoding and
+    // re-owning our own data is pure waste -- for images it costs an ffmpeg
+    // run plus a multi-megabyte wl-copy right on the switch path.
+    if (is_primary_ && left_primary_.load()) {
+        return true;
     }
 
     std::string data;
@@ -1879,6 +2038,24 @@ EiScreen::check_local_clipboard()
     }
     prepared.close();
     const std::string marshalled = prepared.marshall();
+
+    // The wire format ships images as uncompressed BMP over the same TCP
+    // stream that carries input events and keepalives: data the link cannot
+    // move within the keepalive window (30s) gets the client disconnected,
+    // and input stalls behind it for the whole transfer either way. Skip
+    // oversized payloads rather than break the connection.
+    static const size_t limit_bytes = [] {
+        const char* env = getenv("BARRIER_CLIPBOARD_LIMIT_MB");
+        long mb = (env != nullptr) ? atol(env) : 0;
+        return static_cast<size_t>(mb > 0 ? mb : 16) * 1024 * 1024;
+    }();
+    if (marshalled.size() > limit_bytes) {
+        LOG((CLOG_NOTE "ei: clipboard %s is %zu MB; not sending it to the "
+             "client (limit %zu MB; override with BARRIER_CLIPBOARD_LIMIT_MB)",
+             kind.c_str(), marshalled.size() / (1024 * 1024),
+             limit_bytes / (1024 * 1024)));
+        return;
+    }
 
     {
         std::lock_guard<std::mutex> lock(clip_mutex_);

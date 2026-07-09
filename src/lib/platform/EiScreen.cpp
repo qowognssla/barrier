@@ -1140,13 +1140,15 @@ EiScreen::on_capture_activated(unsigned int activation_id, int cursor_x, int cur
     send_screen_event(events_->forIPrimaryScreen().motionOnPrimary(),
                       IPrimaryScreen::MotionInfo::alloc(px, py));
 
-    // Push server-side lock toggles to the client as synthetic key events.
-    // These are queued AFTER the motion above, so the server has already
-    // switched to the client when they are processed (a refused switch drops
-    // them harmlessly in PrimaryClient::keyDown).
+    // Push server-side NumLock/ScrollLock toggles to the client as synthetic
+    // key events. These are queued AFTER the motion above, so the server has
+    // already switched to the client when they are processed (a refused
+    // switch drops them harmlessly in PrimaryClient::keyDown). CapsLock is
+    // NOT handled here: it is reconciled deterministically against a client
+    // shadow on every real switch in leave().
+    client_resync &= ~KeyModifierCapsLock;
     if (client_resync != 0) {
         struct { KeyModifierMask bit; KeyID id; uint32_t keycode; } locks[] = {
-            { KeyModifierCapsLock,   kKeyCapsLock,   KEY_CAPSLOCK },
             { KeyModifierNumLock,    kKeyNumLock,    KEY_NUMLOCK },
             { KeyModifierScrollLock, kKeyScrollLock, KEY_SCROLLLOCK },
         };
@@ -1578,7 +1580,11 @@ EiScreen::handle_receiver_fd()
                 if (press) {
                     switch (keycode) {
                     case KEY_NUMLOCK:    pending_lock_toggles_ ^= KeyModifierNumLock;    break;
-                    case KEY_CAPSLOCK:   pending_lock_toggles_ ^= KeyModifierCapsLock;   break;
+                    case KEY_CAPSLOCK:
+                        pending_lock_toggles_ ^= KeyModifierCapsLock;
+                        // the forwarded press below toggles the client too
+                        client_caps_on_.store(!client_caps_on_.load());
+                        break;
                     case KEY_SCROLLLOCK: pending_lock_toggles_ ^= KeyModifierScrollLock; break;
                     default: break;
                     }
@@ -1753,6 +1759,31 @@ EiScreen::leave()
     // server the portal capture is already active from the barrier hit. Record
     // the switch so the activation watchdog knows the capture is legitimate.
     left_primary_ = true;
+
+    // Reconcile the client's CapsLock with ours on every real switch. This is
+    // the only spot where the switch is guaranteed to happen (we are inside
+    // Server::switchScreen), so the synthetic toggle queued here is processed
+    // right after the cut-over and before any typed key. Without this, caps
+    // enabled before the first crossing (or before barrier started) leaves
+    // the client's caps off while our masks demand it -- and the client then
+    // wraps every letter in VK_CAPITAL strokes, breaking IME composition.
+    if (is_primary_) {
+        bool want_caps =
+            (key_state_->current_barrier_mask() & KeyModifierCapsLock) != 0;
+        if (want_caps != client_caps_on_.load()) {
+            LOG((CLOG_INFO "ei: syncing client CapsLock %s",
+                 want_caps ? "on" : "off"));
+            KeyModifierMask now = key_state_->current_barrier_mask();
+            KeyModifierMask before = want_caps ? (now & ~KeyModifierCapsLock)
+                                               : (now | KeyModifierCapsLock);
+            KeyButton button = static_cast<KeyButton>(KEY_CAPSLOCK);
+            key_state_->sendKeyEvent(getEventTarget(), true,  false,
+                                     kKeyCapsLock, before, 1, button);
+            key_state_->sendKeyEvent(getEventTarget(), false, false,
+                                     kKeyCapsLock, now,    1, button);
+            client_caps_on_.store(want_caps);
+        }
+    }
     return true;
 }
 

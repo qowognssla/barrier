@@ -235,6 +235,12 @@ private:
     // captured; replayed into the local session after returning home, since
     // the compositor never processed those redirected key presses
     std::atomic<uint32_t> pending_lock_toggles_{0};
+    // shadow of the client's CapsLock state (assumed off at startup; flipped
+    // by every CapsLock key we forward or synthesize). When the client's caps
+    // disagrees with the caps bit in our key masks, its key machinery wraps
+    // EVERY letter in VK_CAPITAL toggle+restore strokes -- which commits IME
+    // composition and shatters Korean input into bare jamo.
+    std::atomic<bool>   client_caps_on_{false};
 
     // shadow cursor position used for relative-motion injection
     mutable SInt32      cursor_x_ = 0;

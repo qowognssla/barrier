@@ -24,9 +24,11 @@
 #include <xkbcommon/xkbcommon-names.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <dirent.h>
+#include <thread>
 #include <X11/extensions/XTest.h>
 #include <X11/keysym.h>
 
@@ -496,14 +498,17 @@ EiKeyState::replay_lock_toggles(KeyModifierMask locks)
     }
     XFlush(dpy);
 
-    // The replay flips the LEDs; fold that into the expected LED state, or
-    // the next sync would misread it as a server-side toggle and bounce a
-    // redundant lock toggle back to the client (double-toggle).
+    // Re-baseline the expected LED state from the REAL LEDs, not from a
+    // prediction: on some compositors XTEST key injection does not reach the
+    // seat's lock state at all (observed on GNOME 50 -- the LED stays put).
+    // A wrong baseline would make the next sync misread the unchanged LED as
+    // a server-side toggle and clobber lock state the user set on the client.
     if (replayed != 0) {
-        std::lock_guard<std::mutex> lock(xkb_mutex_);
-        if (last_led_mask_ >= 0) {
-            last_led_mask_ = static_cast<int>(
-                static_cast<KeyModifierMask>(last_led_mask_) ^ replayed);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        KeyModifierMask actual = 0;
+        if (read_lock_leds(actual)) {
+            std::lock_guard<std::mutex> lock(xkb_mutex_);
+            last_led_mask_ = static_cast<int>(actual);
         }
     }
 }

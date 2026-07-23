@@ -161,6 +161,20 @@ You do **not** have to rebuild Barrier on Windows. The protocol is unchanged
 (**protocol version 1.6**), so a stock Windows client interoperates with the
 Ubuntu 26.04 server built above.
 
+The Wayland server sends images in the released client's legacy bitmap format
+by default. If a capture would exceed the default 16 MiB clipboard limit, it is
+resized before transfer; if it still cannot fit, only that clipboard image is
+skipped and the client connection remains active. The limit can be adjusted
+before starting the server:
+
+```sh
+BARRIER_CLIPBOARD_LIMIT_MB=24 /usr/local/bin/barrier
+```
+
+`BARRIER_CLIPBOARD_IMAGE_FORMAT=png` enables compressed PNG transport, but only
+use it when the Windows client was also built from this fork with PNG clipboard
+support. Released Windows clients ignore that newer format.
+
 **Easiest:** download the official Windows installer from the
 [Barrier releases page](https://github.com/debauchee/barrier/releases) and install
 it on Windows 11. Barrier is known to run on Windows 11.

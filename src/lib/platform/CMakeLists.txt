@@ -29,6 +29,9 @@ elseif (UNIX)
     endif()
 endif()
 
+list(APPEND headers ClipboardImageTransport.h)
+list(APPEND sources ClipboardImageTransport.cpp)
+
 if (BARRIER_ADD_HEADERS)
     list(APPEND sources ${headers})
 endif()

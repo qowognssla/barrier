@@ -17,6 +17,7 @@
 
 #include "platform/EiScreen.h"
 #include "platform/EiKeyState.h"
+#include "platform/ClipboardImageTransport.h"
 #include "barrier/mouse_types.h"
 #include "barrier/IPrimaryScreen.h"
 #include "barrier/IScreen.h"
@@ -223,7 +224,8 @@ std::string read_file(const std::string& path)
 // clipboard as PNG, but Barrier's kBitmap is a BMP -- so both directions are
 // needed. Returns empty if no converter succeeds. BMP output is forced to
 // 24bpp BI_RGB, which is what Barrier's kBitmap expects.
-std::string convert_image(const std::string& input, const char* from, const char* to)
+std::string convert_image(const std::string& input, const char* from, const char* to,
+                          unsigned int max_dimension = 0)
 {
     if (input.empty() || from == nullptr || to == nullptr) {
         return std::string();
@@ -251,8 +253,15 @@ std::string convert_image(const std::string& input, const char* from, const char
     bool to_bmp = (std::string(to) == "bmp");
     std::vector<std::string> cmds;
     // ffmpeg: force bgr24 for BMP so it is a plain BI_RGB bitmap.
+    std::string scale;
+    if (max_dimension > 0) {
+        const std::string dimension = std::to_string(max_dimension);
+        scale = " -vf \"scale='min(iw," + dimension + ")':'min(ih," + dimension +
+                ")':force_original_aspect_ratio=decrease\"";
+    }
     cmds.push_back(std::string("timeout 10 ffmpeg -y -loglevel error -i ") + inpath +
-                   (to_bmp ? " -pix_fmt bgr24 " : " ") + outpath + " 2>/dev/null");
+                   scale + (to_bmp ? " -pix_fmt bgr24 " : " ") + outpath +
+                   " 2>/dev/null");
     // Python Pillow fallback (script file avoids shell-quoting the code).
     {
         std::ofstream py(pypath);
@@ -260,13 +269,18 @@ std::string convert_image(const std::string& input, const char* from, const char
             py << "import sys\n"
                   "from PIL import Image\n"
                   "im = Image.open(sys.argv[1])\n"
+                  "limit = int(sys.argv[4])\n"
+                  "if limit > 0:\n"
+                  "    resampling = getattr(Image, 'Resampling', Image)\n"
+                  "    im.thumbnail((limit, limit), resampling.LANCZOS)\n"
                   "fmt = sys.argv[3].upper()\n"
                   "if fmt == 'BMP':\n"
                   "    im = im.convert('RGB')\n"
                   "im.save(sys.argv[2], fmt)\n";
         }
         cmds.push_back(std::string("timeout 10 python3 ") + pypath + " " + inpath + " " +
-                       outpath + " " + to + " 2>/dev/null");
+                       outpath + " " + to + " " + std::to_string(max_dimension) +
+                       " 2>/dev/null");
     }
 
     std::string out;
@@ -2049,44 +2063,76 @@ EiScreen::check_local_clipboard()
         }
     }
 
-    // Build the complete Barrier clipboard on this worker thread. Keep PNG
-    // screenshots compressed on the wire: expanding a 4K capture into a DIB
-    // creates a 20-30MB transfer on the same ordered stream as input and
-    // keepalives.
-    Clipboard prepared;
-    prepared.open(0);
-    prepared.empty();
-    if (kind == "image") {
-        std::string png;
-        if (types_have(types, "image/png")) {
-            png = payload;
-        } else {
-            png = convert_image(payload, "bmp", "png");
-        }
-        if (png.empty()) {
-            prepared.close();
-            LOG((CLOG_WARN "ei: could not convert local clipboard image (%zu bytes)",
-                 payload.size()));
-            return;
-        }
-        prepared.add(IClipboard::kPNG, png);
-    } else if (kind == "html") {
-        prepared.add(IClipboard::kHTML, payload);
-    } else {
-        prepared.add(IClipboard::kText, payload);
-    }
-    prepared.close();
-    const std::string marshalled = prepared.marshall();
+    static const size_t limit_bytes =
+        clipboardImageLimitBytes(getenv("BARRIER_CLIPBOARD_LIMIT_MB"));
+    static const ClipboardImageWireFormat image_wire_format =
+        clipboardImageWireFormat(getenv("BARRIER_CLIPBOARD_IMAGE_FORMAT"));
 
-    // Even compressed images share the same TCP stream as input and
-    // keepalives. Skip pathological payloads rather than breaking the
-    // connection, and publish an empty clipboard so an earlier large image is
-    // not retained by Server and retried on every reconnect.
-    static const size_t limit_bytes = [] {
-        const char* env = getenv("BARRIER_CLIPBOARD_LIMIT_MB");
-        long mb = (env != nullptr) ? atol(env) : 0;
-        return static_cast<size_t>(mb > 0 ? mb : 16) * 1024 * 1024;
-    }();
+    const auto marshal_single_format = [](IClipboard::EFormat format,
+                                          const std::string& data) {
+        Clipboard clipboard;
+        clipboard.open(0);
+        clipboard.empty();
+        clipboard.add(format, data);
+        clipboard.close();
+        return clipboard.marshall();
+    };
+
+    // Released Windows clients only understand kBitmap. Use that compatibility
+    // format by default, but bound and resize the DIB before it can starve input
+    // and keepalives on Barrier's ordered connection. Updated clients may opt
+    // into compressed PNG with BARRIER_CLIPBOARD_IMAGE_FORMAT=png.
+    std::string marshalled;
+    if (kind == "image") {
+        const bool source_is_png = types_have(types, "image/png");
+        const char* source_format = source_is_png ? "png" : "bmp";
+        if (image_wire_format == ClipboardImageWireFormat::PNG) {
+            std::string png = source_is_png
+                ? payload : convert_image(payload, "bmp", "png");
+            if (png.empty()) {
+                LOG((CLOG_WARN "ei: could not encode local clipboard image as PNG "
+                     "(%zu bytes)", payload.size()));
+                return;
+            }
+            marshalled = marshal_single_format(IClipboard::kPNG, png);
+        } else {
+            std::string bmp = source_is_png
+                ? convert_image(payload, "png", "bmp") : payload;
+            std::string dib = bmp_to_dib(bmp);
+            if (dib.empty()) {
+                LOG((CLOG_WARN "ei: could not encode local clipboard image as a "
+                     "legacy bitmap (%zu bytes)", payload.size()));
+                return;
+            }
+            marshalled = marshal_single_format(IClipboard::kBitmap, dib);
+
+            if (marshalled.size() > limit_bytes) {
+                const unsigned int max_dimension =
+                    legacyBitmapMaxDimension(limit_bytes);
+                std::string resized_bmp = convert_image(
+                    payload, source_format, "bmp", max_dimension);
+                std::string resized_dib = bmp_to_dib(resized_bmp);
+                if (!resized_dib.empty()) {
+                    const size_t original_size = marshalled.size();
+                    marshalled = marshal_single_format(
+                        IClipboard::kBitmap, resized_dib);
+                    LOG((CLOG_NOTE "ei: resized legacy clipboard image to fit the "
+                         "wire limit (%zu MB -> %zu MB, max dimension %u)",
+                         original_size / (1024 * 1024),
+                         marshalled.size() / (1024 * 1024), max_dimension));
+                }
+            }
+        }
+    } else if (kind == "html") {
+        marshalled = marshal_single_format(IClipboard::kHTML, payload);
+    } else {
+        marshalled = marshal_single_format(IClipboard::kText, payload);
+    }
+
+    // All image representations share the same TCP stream as input and
+    // keepalives. If conversion still cannot fit the limit, publish an empty
+    // clipboard so the old large value is not retained and retried after each
+    // reconnect.
     if (marshalled.size() > limit_bytes) {
         LOG((CLOG_NOTE "ei: clipboard %s is %zu MB; not sending it to the "
              "client (limit %zu MB; override with BARRIER_CLIPBOARD_LIMIT_MB)",

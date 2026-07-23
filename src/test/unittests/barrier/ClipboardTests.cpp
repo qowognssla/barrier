@@ -255,6 +255,19 @@ TEST(ClipboardTests, marshallAndUnmarshall_withPng_preservesCompressedImage)
     destination.close();
 }
 
+TEST(ClipboardTests, marshall_withLegacyBitmap_keepsReleasedClientFormatId)
+{
+    Clipboard clipboard;
+    clipboard.open(0);
+    clipboard.add(IClipboard::kBitmap, "dib-data");
+    clipboard.close();
+
+    const String actual = clipboard.marshall();
+
+    ASSERT_GE(actual.size(), 8u);
+    EXPECT_EQ(2, static_cast<unsigned char>(actual[7]));
+}
+
 TEST(ClipboardTests, marshall_withHtmlAndText_has2Formats)
 {
     Clipboard clipboard;

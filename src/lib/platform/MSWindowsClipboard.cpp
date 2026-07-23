@@ -21,6 +21,7 @@
 #include "platform/MSWindowsClipboardTextConverter.h"
 #include "platform/MSWindowsClipboardUTF16Converter.h"
 #include "platform/MSWindowsClipboardBitmapConverter.h"
+#include "platform/MSWindowsClipboardPNGConverter.h"
 #include "platform/MSWindowsClipboardHTMLConverter.h"
 #include "platform/MSWindowsClipboardFacade.h"
 #include "arch/win32/ArchMiscWindows.h"
@@ -40,6 +41,7 @@ MSWindowsClipboard::MSWindowsClipboard(HWND window) :
 {
     // add converters, most desired first
     m_converters.push_back(new MSWindowsClipboardUTF16Converter);
+    m_converters.push_back(new MSWindowsClipboardPNGConverter);
     m_converters.push_back(new MSWindowsClipboardBitmapConverter);
     m_converters.push_back(new MSWindowsClipboardHTMLConverter);
 }
@@ -101,6 +103,16 @@ void
 MSWindowsClipboard::add(EFormat format, const std::string& data)
 {
     LOG((CLOG_DEBUG "add %d bytes to clipboard format: %d", data.size(), format));
+
+    // A compressed PNG is the transport representation. Also expose CF_DIB
+    // so applications which do not understand Windows' registered PNG format
+    // can paste it without forcing the network transfer back to a huge BMP.
+    if (format == IClipboard::kPNG) {
+        HANDLE dib = convertPNGToDIB(data);
+        if (dib != nullptr) {
+            m_facade->write(dib, CF_DIB);
+        }
+    }
 
     // convert data to win32 form
     for (ConverterList::const_iterator index = m_converters.begin();

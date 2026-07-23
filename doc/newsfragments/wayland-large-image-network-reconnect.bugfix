@@ -1,0 +1,5 @@
+Wayland screenshot clipboard transfers now stay PNG-compressed on the wire,
+prevent oversized BMP traffic from starving input or disconnecting clients.
+Oversized images clear stale transfer state instead of being retried after every
+reconnect. Servers also pin one stable address when active IPv4 interfaces
+overlap and refresh their Zeroconf registration when addresses change.

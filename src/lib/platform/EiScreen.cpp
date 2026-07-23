@@ -1919,7 +1919,7 @@ EiScreen::apply_remote_clipboard(const std::string& data)
     IClipboard::unmarshall(&clipboard, data, 0);
 
     // wl-copy can only advertise a single payload per invocation, so pick the
-    // richest representation available: image > HTML > text. The change-
+    // richest representation available: PNG > bitmap > HTML > text. The change-
     // detection thread uses the same priority, so the signature we record below
     // matches what it will read back (breaking the echo loop for every format).
     std::string kind = "text";
@@ -1927,7 +1927,14 @@ EiScreen::apply_remote_clipboard(const std::string& data)
     const char* mime = nullptr;   // nullptr => plain text via wl_copy()
 
     if (clipboard.open(0)) {
-        if (clipboard.has(IClipboard::kBitmap)) {
+        if (clipboard.has(IClipboard::kPNG)) {
+            payload = clipboard.get(IClipboard::kPNG);
+            if (!payload.empty()) {
+                mime = "image/png";
+                kind = "image";
+            }
+        }
+        if (mime == nullptr && clipboard.has(IClipboard::kBitmap)) {
             std::string bmp = dib_to_bmp(clipboard.get(IClipboard::kBitmap));
             if (!bmp.empty()) {
                 // Linux apps overwhelmingly expect image/png for paste, so
@@ -2042,26 +2049,27 @@ EiScreen::check_local_clipboard()
         }
     }
 
-    // Build the complete Barrier clipboard on this worker thread. In
-    // particular, PNG-to-DIB conversion may invoke external codecs and must
-    // never run on the event loop that services heartbeats and input capture.
+    // Build the complete Barrier clipboard on this worker thread. Keep PNG
+    // screenshots compressed on the wire: expanding a 4K capture into a DIB
+    // creates a 20-30MB transfer on the same ordered stream as input and
+    // keepalives.
     Clipboard prepared;
     prepared.open(0);
     prepared.empty();
     if (kind == "image") {
-        std::string dib;
+        std::string png;
         if (types_have(types, "image/png")) {
-            dib = bmp_to_dib(convert_image(payload, "png", "bmp"));
+            png = payload;
         } else {
-            dib = bmp_to_dib(payload);
+            png = convert_image(payload, "bmp", "png");
         }
-        if (dib.empty()) {
+        if (png.empty()) {
             prepared.close();
             LOG((CLOG_WARN "ei: could not convert local clipboard image (%zu bytes)",
                  payload.size()));
             return;
         }
-        prepared.add(IClipboard::kBitmap, dib);
+        prepared.add(IClipboard::kPNG, png);
     } else if (kind == "html") {
         prepared.add(IClipboard::kHTML, payload);
     } else {
@@ -2070,11 +2078,10 @@ EiScreen::check_local_clipboard()
     prepared.close();
     const std::string marshalled = prepared.marshall();
 
-    // The wire format ships images as uncompressed BMP over the same TCP
-    // stream that carries input events and keepalives: data the link cannot
-    // move within the keepalive window (30s) gets the client disconnected,
-    // and input stalls behind it for the whole transfer either way. Skip
-    // oversized payloads rather than break the connection.
+    // Even compressed images share the same TCP stream as input and
+    // keepalives. Skip pathological payloads rather than breaking the
+    // connection, and publish an empty clipboard so an earlier large image is
+    // not retained by Server and retried on every reconnect.
     static const size_t limit_bytes = [] {
         const char* env = getenv("BARRIER_CLIPBOARD_LIMIT_MB");
         long mb = (env != nullptr) ? atol(env) : 0;
@@ -2085,6 +2092,24 @@ EiScreen::check_local_clipboard()
              "client (limit %zu MB; override with BARRIER_CLIPBOARD_LIMIT_MB)",
              kind.c_str(), marshalled.size() / (1024 * 1024),
              limit_bytes / (1024 * 1024)));
+        Clipboard empty;
+        const std::string empty_marshaled = empty.marshall();
+        {
+            std::lock_guard<std::mutex> lock(clip_mutex_);
+            if (clip_last_seen_ != sig) {
+                return;
+            }
+            clip_marshaled_ = empty_marshaled;
+        }
+
+        IScreen::ClipboardInfo* info = static_cast<IScreen::ClipboardInfo*>(
+            malloc(sizeof(IScreen::ClipboardInfo)));
+        if (info != nullptr) {
+            info->m_id = kClipboardClipboard;
+            info->m_sequenceNumber = seq_num_.load();
+            events_->addEvent(Event(events_->forClipboard().clipboardGrabbed(),
+                                    getEventTarget(), info));
+        }
         return;
     }
 

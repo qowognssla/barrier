@@ -20,9 +20,11 @@
 #include "MainWindow.h"
 #include "ZeroconfRegister.h"
 #include "ZeroconfBrowser.h"
+#include "NetworkAddressUtil.h"
 
 #include <QtNetwork>
 #include <QMessageBox>
+#include <QTimer>
 #define _MSL_STDINT_H
 #include <stdint.h>
 #include <dns_sd.h>
@@ -33,12 +35,6 @@
 #else
 #include <stdlib.h>
 #endif
-
-static const QStringList preferedIPAddress(
-                QStringList() <<
-                "192.168." <<
-                "10." <<
-                "172.");
 
 const char* ZeroconfService:: m_ServerServiceName = "_barrierServerZeroconf._tcp";
 const char* ZeroconfService:: m_ClientServiceName = "_barrierClientZeroconf._tcp";
@@ -63,10 +59,14 @@ ZeroconfService::ZeroconfService(MainWindow* mainWindow) :
     m_pMainWindow(mainWindow),
     m_pZeroconfBrowser(0),
     m_pZeroconfRegister(0),
-    m_ServiceRegistered(false)
+    m_ServiceRegistered(false),
+    m_ZeroconfListening(false),
+    m_IsServer(m_pMainWindow->barrier_type() == BarrierType::Server),
+    m_NetworkFingerprint(localNetworkFingerprint()),
+    m_pNetworkTimer(0)
 {
     silence_avahi_warning();
-    if (m_pMainWindow->barrier_type() == BarrierType::Server) {
+    if (m_IsServer) {
         if (registerService(true)) {
             m_pZeroconfBrowser = new ZeroconfBrowser(this);
             connect(m_pZeroconfBrowser, SIGNAL(
@@ -85,8 +85,19 @@ ZeroconfService::ZeroconfService(MainWindow* mainWindow) :
             QLatin1String(m_ServerServiceName));
     }
 
-    connect(m_pZeroconfBrowser, SIGNAL(error(DNSServiceErrorType)),
-        this, SLOT(errorHandle(DNSServiceErrorType)));
+    if (m_pZeroconfBrowser != nullptr) {
+        connect(m_pZeroconfBrowser, SIGNAL(error(DNSServiceErrorType)),
+            this, SLOT(errorHandle(DNSServiceErrorType)));
+    }
+
+    // Qt does not provide one portable address-change signal across all of
+    // the Qt 5/6 versions Barrier supports. A lightweight fingerprint poll
+    // keeps the advertised address synchronized without touching the core
+    // process when the network is unchanged.
+    m_pNetworkTimer = new QTimer(this);
+    m_pNetworkTimer->setInterval(1000);
+    connect(m_pNetworkTimer, SIGNAL(timeout()), this, SLOT(refreshNetworkState()));
+    m_pNetworkTimer->start();
 }
 
 ZeroconfService::~ZeroconfService()
@@ -126,54 +137,56 @@ void ZeroconfService::errorHandle(DNSServiceErrorType errorCode)
 
 QString ZeroconfService::getLocalIPAddresses()
 {
-    QStringList addresses;
-    for (const QHostAddress& address : QNetworkInterface::allAddresses()) {
-        if (address.protocol() == QAbstractSocket::IPv4Protocol &&
-            address != QHostAddress(QHostAddress::LocalHost)) {
-            addresses.append(address.toString());
-        }
-    }
-
-    for (const QString& preferedIP : preferedIPAddress) {
-        for (const QString& address : addresses) {
-            if (address.startsWith(preferedIP)) {
-                return address;
-            }
-        }
-    }
-
-    return "";
+    return preferredServerAddress();
 }
 
-bool ZeroconfService::registerService(bool server)
+QString ZeroconfService::preferredServerAddress() const
+{
+    const QList<LocalIPv4Address> addresses = activeLocalIPv4Addresses();
+    const QString unambiguous = recommendedServerBindAddress(addresses);
+    if (!unambiguous.isEmpty()) {
+        return unambiguous;
+    }
+    return preferredLocalIPv4Address(addresses, defaultRouteInterfaceName());
+}
+
+bool ZeroconfService::registerService(bool server, bool showAddressWarning)
 {
     bool result = true;
 
     if (!m_ServiceRegistered) {
-        if (!m_zeroconfServer.listen()) {
+        if (!m_ZeroconfListening && !m_zeroconfServer.listen()) {
             QMessageBox::critical(0, tr("Zero configuration service"),
                 tr("Unable to start the zeroconf: %1.")
                 .arg(m_zeroconfServer.errorString()));
             result = false;
         }
         else {
-            m_pZeroconfRegister = new ZeroconfRegister(this);
+            m_ZeroconfListening = true;
             if (server) {
                 QString localIP = getLocalIPAddresses();
                 if (localIP.isEmpty()) {
-                    QMessageBox::warning(m_pMainWindow, tr("Barrier"),
-                        tr("Failed to get local IP address. "
-                           "Please manually type in server address "
-                           "on your clients"));
+                    if (showAddressWarning) {
+                        QMessageBox::warning(m_pMainWindow, tr("Barrier"),
+                            tr("Failed to get local IP address. "
+                               "Please manually type in server address "
+                               "on your clients"));
+                    }
+                    return result;
                 }
-                else {
-                    m_pZeroconfRegister->registerService(
-                        ZeroconfRecord(tr("%1").arg(localIP),
-                        QLatin1String(m_ServerServiceName), QString()),
-                        m_zeroconfServer.serverPort());
-                }
+                m_pZeroconfRegister = new ZeroconfRegister(this);
+                connect(m_pZeroconfRegister, SIGNAL(error(DNSServiceErrorType)),
+                        this, SLOT(errorHandle(DNSServiceErrorType)));
+                m_pZeroconfRegister->registerService(
+                    ZeroconfRecord(tr("%1").arg(localIP),
+                    QLatin1String(m_ServerServiceName), QString()),
+                    m_zeroconfServer.serverPort());
+                m_RegisteredAddress = localIP;
             }
             else {
+                m_pZeroconfRegister = new ZeroconfRegister(this);
+                connect(m_pZeroconfRegister, SIGNAL(error(DNSServiceErrorType)),
+                        this, SLOT(errorHandle(DNSServiceErrorType)));
                 m_pZeroconfRegister->registerService(
                     ZeroconfRecord(tr("%1").arg(m_pMainWindow->getScreenName()),
                     QLatin1String(m_ClientServiceName), QString()),
@@ -185,4 +198,29 @@ bool ZeroconfService::registerService(bool server)
     }
 
     return result;
+}
+
+void ZeroconfService::refreshNetworkState()
+{
+    const QString fingerprint = localNetworkFingerprint();
+    if (fingerprint == m_NetworkFingerprint) {
+        return;
+    }
+    m_NetworkFingerprint = fingerprint;
+    emit networkConfigurationChanged();
+
+    if (!m_IsServer) {
+        return;
+    }
+
+    const QString address = preferredServerAddress();
+    if (address == m_RegisteredAddress) {
+        return;
+    }
+
+    delete m_pZeroconfRegister;
+    m_pZeroconfRegister = nullptr;
+    m_ServiceRegistered = false;
+    m_RegisteredAddress.clear();
+    registerService(true, false);
 }

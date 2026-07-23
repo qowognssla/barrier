@@ -27,6 +27,7 @@ typedef int32_t  DNSServiceErrorType;
 class ZeroconfRegister;
 class ZeroconfBrowser;
 class MainWindow;
+class QTimer;
 
 class ZeroconfService : public QObject
 {
@@ -36,14 +37,19 @@ public:
     ZeroconfService(MainWindow* mainWindow);
     ~ZeroconfService();
 
+signals:
+    void networkConfigurationChanged();
+
 private slots:
     void serverDetected(const QList<ZeroconfRecord>& list);
     void clientDetected(const QList<ZeroconfRecord>& list);
     void errorHandle(DNSServiceErrorType errorCode);
+    void refreshNetworkState();
 
 private:
     QString getLocalIPAddresses();
-    bool registerService(bool server);
+    bool registerService(bool server, bool showAddressWarning = true);
+    QString preferredServerAddress() const;
 
 private:
     MainWindow* m_pMainWindow;
@@ -51,6 +57,11 @@ private:
     ZeroconfBrowser* m_pZeroconfBrowser;
     ZeroconfRegister* m_pZeroconfRegister;
     bool m_ServiceRegistered;
+    bool m_ZeroconfListening;
+    bool m_IsServer;
+    QString m_RegisteredAddress;
+    QString m_NetworkFingerprint;
+    QTimer* m_pNetworkTimer;
 
     static const char* m_ServerServiceName;
     static const char* m_ClientServiceName;

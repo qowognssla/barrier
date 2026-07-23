@@ -238,6 +238,23 @@ TEST(ClipboardTests, marshall_withHtmlAdded_typeCharIsHtml)
     EXPECT_EQ(IClipboard::kHTML, (int)actual[7]);
 }
 
+TEST(ClipboardTests, marshallAndUnmarshall_withPng_preservesCompressedImage)
+{
+    const String png("\x89PNG\r\n\x1a\nimage-data", 18);
+    Clipboard source;
+    source.open(0);
+    source.add(IClipboard::kPNG, png);
+    source.close();
+
+    Clipboard destination;
+    destination.unmarshall(source.marshall(), 0);
+
+    destination.open(0);
+    EXPECT_TRUE(destination.has(IClipboard::kPNG));
+    EXPECT_EQ(png, destination.get(IClipboard::kPNG));
+    destination.close();
+}
+
 TEST(ClipboardTests, marshall_withHtmlAndText_has2Formats)
 {
     Clipboard clipboard;

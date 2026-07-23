@@ -24,6 +24,7 @@
 #include "ServerConfigDialog.h"
 #include "SettingsDialog.h"
 #include "ZeroconfService.h"
+#include "NetworkAddressUtil.h"
 #include "DataDownloader.h"
 #include "CommandProcess.h"
 #include "FingerprintAcceptDialog.h"
@@ -695,10 +696,19 @@ BarrierType MainWindow::barrier_type() const
 
 QString MainWindow::address()
 {
-    QString address = appConfig().networkInterface();
+    QString address = serverBindAddress();
     if (!address.isEmpty())
         address = "[" + address + "]";
     return address + ":" + QString::number(appConfig().port());
+}
+
+QString MainWindow::serverBindAddress() const
+{
+    const QString configured = m_AppConfig->networkInterface();
+    if (!configured.isEmpty()) {
+        return configured;
+    }
+    return recommendedServerBindAddress();
 }
 
 QString MainWindow::appPath(const QString& name)
@@ -738,6 +748,7 @@ bool MainWindow::serverArgs(QStringList& args, QString& app)
     // wrap in quotes in case username contains spaces.
     configFilename = QString("\"%1\"").arg(configFilename);
 #endif
+    m_RunningServerAddress = serverBindAddress();
     args << "-c" << configFilename << "--address" << address();
 
     return true;
@@ -989,8 +1000,43 @@ void MainWindow::updateZeroconfService()
 
             if (m_AppConfig->autoConfig() || barrier_type() == BarrierType::Server) {
                 m_pZeroconfService = new ZeroconfService(this);
+                connect(m_pZeroconfService,
+                        SIGNAL(networkConfigurationChanged()),
+                        this, SLOT(networkConfigurationChanged()));
             }
         }
+    }
+}
+
+void MainWindow::networkConfigurationChanged()
+{
+    m_pLabelIpAddresses->setText(getIPAddresses());
+
+    if (barrier_type() != BarrierType::Server ||
+        m_ExpectedRunningState != kStarted ||
+        !m_AppConfig->networkInterface().isEmpty()) {
+        return;
+    }
+
+    const QString newAddress = serverBindAddress();
+    const QList<LocalIPv4Address> currentAddresses = activeLocalIPv4Addresses();
+    bool runningAddressStillExists = m_RunningServerAddress.isEmpty();
+    for (const LocalIPv4Address& address : currentAddresses) {
+        if (address.address == m_RunningServerAddress) {
+            runningAddressStillExists = true;
+            break;
+        }
+    }
+    // Going from a pinned address back to wildcard remains valid while that
+    // address exists. Restart only when ambiguity appears or the selected
+    // address actually changes, avoiding unnecessary client interruptions.
+    if ((!newAddress.isEmpty() && newAddress != m_RunningServerAddress) ||
+        (!m_RunningServerAddress.isEmpty() && !runningAddressStillExists)) {
+        const QString destination = newAddress.isEmpty()
+            ? tr("all available interfaces") : newAddress;
+        appendLogInfo(tr("network configuration changed; restarting server on %1")
+                          .arg(destination));
+        restartBarrier();
     }
 }
 

@@ -51,6 +51,10 @@ if (UNIX)
     endif()
 endif()
 
+if (WIN32)
+    target_link_libraries(platform windowscodecs ole32)
+endif()
+
 if (APPLE)
     find_library(COCOA_LIBRARY Cocoa)
     target_link_libraries(platform ${COCOA_LIBRARY})

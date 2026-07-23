@@ -1557,8 +1557,15 @@ Server::onClipboardChanged(BaseClientProxy* sender,
 	// should be the expected client
 	assert(sender == m_clients.find(clipboard.m_clipboardOwner)->second);
 
-	// get data
-	sender->getClipboard(id, &clipboard.m_clipboard);
+	// get data. A platform clipboard may prepare a slow clipboard
+	// asynchronously. Do not reuse and retransmit the previous value when the
+	// new value is not ready yet; for screenshots that stale value can be many
+	// megabytes and can otherwise break every reconnect until the server is
+	// restarted.
+	if (!sender->getClipboard(id, &clipboard.m_clipboard)) {
+		LOG((CLOG_DEBUG "screen \"%s\" clipboard %d is not ready", getName(sender).c_str(), id));
+		return;
+	}
 
 	// ignore if data hasn't changed
     std::string data = clipboard.m_clipboard.marshall();

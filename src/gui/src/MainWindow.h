@@ -150,6 +150,7 @@ public slots:
         void setStatus(const QString& status);
         void updateFromLogLine(const QString& line);
         QString getIPAddresses();
+        QString serverBindAddress() const;
         void stopService();
         void stopDesktop();
         void changeEvent(QEvent* event);
@@ -197,6 +198,7 @@ public slots:
         QMutex m_StopDesktopMutex;
         SslCertificate* m_pSslCertificate;
         QStringList m_PendingClientNames;
+        QString m_RunningServerAddress;
         LogWindow *m_pLogWindow;
 
         bool m_fingerprint_expanded = false;
@@ -206,6 +208,7 @@ private slots:
     void on_m_pComboServerList_currentIndexChanged(int );
     void on_m_pButtonReload_clicked();
     void installBonjour();
+    void networkConfigurationChanged();
 
 };
 

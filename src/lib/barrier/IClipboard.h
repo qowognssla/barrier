@@ -51,6 +51,10 @@ public:
     14 byte header (i.e. starting at the INFOHEADER) and with the image
     data immediately following the 40 byte INFOHEADER.
 
+    \c kPNG is an image encoded as a complete PNG file.  It is preferred for
+    transport because screenshots encoded as a BMP are often tens of
+    megabytes and share the same ordered connection as input and keepalives.
+
     \c kHTML is a text format encoded in UTF-8 and containing a valid
     HTML fragment (but not necessarily a complete HTML document).
     Newlines are LF.
@@ -58,7 +62,8 @@ public:
     enum EFormat {
         kText,            //!< Text format, UTF-8, newline is LF
         kHTML,            //!< HTML format, HTML fragment, UTF-8, newline is LF
-        kBitmap,        //!< Bitmap format, BMP 24/32bpp, BI_RGB
+        kBitmap,          //!< Bitmap format, BMP 24/32bpp, BI_RGB
+        kPNG,             //!< PNG image, including the PNG file header
         kNumFormats        //!< The number of clipboard formats
     };
 

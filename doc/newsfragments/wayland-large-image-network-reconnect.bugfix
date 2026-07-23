@@ -3,4 +3,6 @@ bitmap that works with released Windows clients. Oversized images are resized
 before transfer, or clear stale transfer state instead of starving input and
 being retried after every reconnect. Updated clients can opt into PNG transport.
 Servers also pin one stable address when active IPv4 interfaces overlap and
-refresh their Zeroconf registration when addresses change.
+refresh their Zeroconf registration when addresses change. Zeroconf service
+registration now falls back to Avahi's supported flags instead of showing
+error -65544 on every Ubuntu startup.

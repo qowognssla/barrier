@@ -60,6 +60,23 @@ void ZeroconfRegister::registerService(const ZeroconfRecord& record,
         record.replyDomain.isEmpty() ? 0 : record.replyDomain.toUtf8().constData(),
         0, bigEndianPort, 0, 0, registerService, this);
 
+    // Avahi's Bonjour compatibility layer does not implement
+    // kDNSServiceFlagsNoAutoRename and returns kDNSServiceErr_Unsupported.
+    // Keep the stricter behaviour where it is available, but retry with the
+    // portable flag set before reporting an error to the GUI.
+    if (err == kDNSServiceErr_Unsupported) {
+        if (m_DnsServiceRef) {
+            DNSServiceRefDeallocate(m_DnsServiceRef);
+            m_DnsServiceRef = 0;
+        }
+        err = DNSServiceRegister(&m_DnsServiceRef,
+            0, 0,
+            record.serviceName.toUtf8().constData(),
+            record.registeredType.toUtf8().constData(),
+            record.replyDomain.isEmpty() ? 0 : record.replyDomain.toUtf8().constData(),
+            0, bigEndianPort, 0, 0, registerService, this);
+    }
+
     if (err != kDNSServiceErr_NoError) {
         emit error(err);
     }

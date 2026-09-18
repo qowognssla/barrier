@@ -309,6 +309,7 @@ elseif (${CMAKE_SYSTEM_NAME} MATCHES "Windows")
         /DSYSAPI_WIN32=1
         /DWINAPI_MSWINDOWS=1
         /D_SILENCE_TR1_NAMESPACE_DEPRECATION_WARNING=1  # tr1 is used from gtest and gmock
+        /D_HAS_TR1_NAMESPACE=1  # MSVC drops std::tr1 in C++17 mode (Qt6 targets) but gtest 1.6 needs it
         /DWIN32
         /D_WINDOWS
         /D_CRT_SECURE_NO_WARNINGS

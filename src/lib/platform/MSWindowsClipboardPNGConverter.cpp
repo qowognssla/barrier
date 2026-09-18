@@ -84,7 +84,8 @@ MSWindowsClipboardPNGConverter::toIClipboard(HANDLE data) const
 HANDLE
 convertPNGToDIB(const std::string& png)
 {
-    if (png.empty() || png.size() > std::numeric_limits<DWORD>::max()) {
+    // Parenthesise max() so the windows.h min/max macros do not expand it.
+    if (png.empty() || png.size() > (std::numeric_limits<DWORD>::max)()) {
         return nullptr;
     }
 
@@ -139,10 +140,10 @@ convertPNGToDIB(const std::string& png)
     const uint64_t pixels64 = stride64 * static_cast<uint64_t>(height);
     const uint64_t total64 = sizeof(BITMAPINFOHEADER) + pixels64;
     if (SUCCEEDED(hr) && width > 0 && height > 0 &&
-        height <= static_cast<UINT>(std::numeric_limits<LONG>::max()) &&
-        stride64 <= std::numeric_limits<UINT>::max() &&
-        pixels64 <= std::numeric_limits<UINT>::max() &&
-        total64 <= std::numeric_limits<SIZE_T>::max()) {
+        height <= static_cast<UINT>((std::numeric_limits<LONG>::max)()) &&
+        stride64 <= (std::numeric_limits<UINT>::max)() &&
+        pixels64 <= (std::numeric_limits<UINT>::max)() &&
+        total64 <= (std::numeric_limits<SIZE_T>::max)()) {
         HGLOBAL dib = GlobalAlloc(GMEM_MOVEABLE | GMEM_DDESHARE,
                                   static_cast<SIZE_T>(total64));
         BYTE* memory = static_cast<BYTE*>(GlobalLock(dib));

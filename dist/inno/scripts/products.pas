@@ -284,7 +284,8 @@ function IsIA64: boolean;
 	Gets whether the computer is IA64 (Itanium 64 bits).
 }
 begin
-	Result := (not isForcedX86) and Is64BitInstallMode and (ProcessorArchitecture = paIA64);
+	// Inno Setup 6.3+ removed Itanium support (and the paIA64 identifier).
+	Result := false;
 end;
 
 function GetString(x86, x64, ia64: String): String;

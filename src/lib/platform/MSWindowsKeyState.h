@@ -181,6 +181,7 @@ private:
 	void				addKeyEntry(barrier::KeyMap& keyMap, barrier::KeyMap::KeyItem& item);
 
 	void				init();
+	void				syncCapsLockWithServer(KeyID id, KeyModifierMask mask);
 
 private:
 	// not implemented
@@ -202,6 +203,10 @@ private:
 
 	// the timer used to check for fixing key state
 	EventQueueTimer*	m_fixTimer;
+
+	// last synthetic CapsLock toggle issued to follow the server's state
+	DWORD				m_capsSyncTick = 0;
+	bool				m_capsSyncWant = false;
 
 	// the groups (keyboard layouts)
 	GroupList			m_groups;

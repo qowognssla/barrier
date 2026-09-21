@@ -778,7 +778,54 @@ void
 MSWindowsKeyState::fakeKeyDown(KeyID id, KeyModifierMask mask,
 				KeyButton button)
 {
+	syncCapsLockWithServer(id, mask);
 	KeyState::fakeKeyDown(id, mask, button);
+}
+
+void
+MSWindowsKeyState::syncCapsLockWithServer(KeyID id, KeyModifierMask mask)
+{
+	// The server's CapsLock key itself is never forwarded (isIgnoredKey), so
+	// the only thing we learn about the server's caps state is the caps bit
+	// in the modifier mask of every other key. KeyState resolves a mismatch
+	// per key by wrapping the key in VK_CAPITAL toggle+restore strokes, and
+	// each of those strokes commits the Korean IME composition ("안녕" typed
+	// with CapsLock on comes out as "ㅇㅏㄴㄴㅕㅇ"). Instead, flip the real
+	// CapsLock exactly once so the client simply follows the server.
+	if (isIgnoredKey(id, mask)) {
+		return;
+	}
+	const bool want = ((mask & KeyModifierCapsLock) != 0);
+	bool have = ((GetKeyState(VK_CAPITAL) & 0x01) != 0);
+
+	// GetKeyState() can lag a few ms behind a toggle we just injected; do not
+	// toggle twice because of a stale reading right after our own stroke.
+	if (have != want && m_capsSyncWant == want &&
+		(GetTickCount() - m_capsSyncTick) < 500) {
+		have = want;
+	}
+	if (have == want) {
+		return;
+	}
+
+	KeyButton capsButton = virtualKeyToButton(VK_CAPITAL);
+	if (capsButton == 0) {
+		return;
+	}
+	LOG((CLOG_DEBUG "turning CapsLock %s to match the server", want ? "on" : "off"));
+	fakeKey(Keystroke(capsButton, true,  false, VK_CAPITAL));
+	fakeKey(Keystroke(capsButton, false, false, VK_CAPITAL));
+	m_capsSyncTick = GetTickCount();
+	m_capsSyncWant = want;
+
+	// keep the mask used for mapping the upcoming key in step
+	KeyModifierMask& active = getActiveModifiersRValue();
+	if (want) {
+		active |= KeyModifierCapsLock;
+	}
+	else {
+		active &= ~KeyModifierCapsLock;
+	}
 }
 
 bool

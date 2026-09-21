@@ -110,6 +110,7 @@ public:
     virtual bool        leave();
     virtual bool        setClipboard(ClipboardID, const IClipboard*);
     virtual void        checkClipboards();
+    virtual bool        hasSingleClipboard() const { return true; }
     virtual void        openScreensaver(bool notify);
     virtual void        closeScreensaver();
     virtual void        screensaver(bool activate);

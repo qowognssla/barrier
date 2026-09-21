@@ -87,6 +87,15 @@ public:
     */
     virtual void        checkClipboards() = 0;
 
+    //! Check for a single system clipboard
+    /*!
+    Return true if every ClipboardID maps onto the same system clipboard
+    (Windows has no separate PRIMARY selection).  On such platforms the
+    clipboard IDs are not independent: data applied for one ID replaces
+    the other, and owning one means owning the other.
+    */
+    virtual bool        hasSingleClipboard() const { return false; }
+
     //! Open screen saver
     /*!
     Open the screen saver.  If \c notify is true then this object must

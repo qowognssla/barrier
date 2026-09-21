@@ -275,9 +275,45 @@ Client::leave()
 void
 Client::setClipboard(ClipboardID id, const IClipboard* clipboard)
 {
-     m_screen->setClipboard(id, clipboard);
+    if (m_screen->hasSingleClipboard()) {
+        // Every ID is the same system clipboard here (Windows).  The server
+        // only owns the CLIPBOARD selection on Wayland, so it never tells us
+        // to release kClipboardSelection; without this, a screenshot we just
+        // received would be read back as "our" selection on the next leave()
+        // and re-uploaded to the server in full (12+ MB per switch).
+        for (ClipboardID other = 0; other < kClipboardEnd; ++other) {
+            m_ownClipboard[other]  = false;
+            m_sentClipboard[other] = false;
+        }
+
+        // An empty selection must not wipe the CLIPBOARD data that was
+        // applied a moment earlier under the other ID.
+        if (id == kClipboardSelection && clipboard != NULL &&
+            !clipboardHasData(clipboard)) {
+            LOG((CLOG_DEBUG "ignoring empty clipboard %d on a single-clipboard platform", id));
+            return;
+        }
+    }
+
+    m_screen->setClipboard(id, clipboard);
     m_ownClipboard[id]  = false;
     m_sentClipboard[id] = false;
+}
+
+bool
+Client::clipboardHasData(const IClipboard* clipboard)
+{
+    bool hasData = false;
+    if (clipboard->open(0)) {
+        for (SInt32 format = 0; format != IClipboard::kNumFormats; ++format) {
+            if (clipboard->has(static_cast<IClipboard::EFormat>(format))) {
+                hasData = true;
+                break;
+            }
+        }
+        clipboard->close();
+    }
+    return hasData;
 }
 
 void

@@ -106,6 +106,13 @@ public:
     */
     void                grabClipboard(ClipboardID);
 
+    //! Check for a single system clipboard
+    /*!
+    Returns true if all clipboard IDs share one system clipboard.
+    See IPlatformScreen::hasSingleClipboard().
+    */
+    bool                hasSingleClipboard() const;
+
     //! Activate/deactivate screen saver
     /*!
     Forcibly activates the screen saver if \c activate is true otherwise

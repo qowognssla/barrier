@@ -175,6 +175,12 @@ Screen::grabClipboard(ClipboardID id)
     m_screen->setClipboard(id, NULL);
 }
 
+bool
+Screen::hasSingleClipboard() const
+{
+    return m_screen->hasSingleClipboard();
+}
+
 void
 Screen::screensaver(bool activate)
 {

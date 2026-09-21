@@ -164,6 +164,7 @@ public:
 
 private:
     void                sendClipboard(ClipboardID);
+    static bool         clipboardHasData(const IClipboard*);
     void                sendEvent(Event::Type, void*);
     void                sendConnectionFailedEvent(const char* msg);
     void                sendFileChunk(const void* data);

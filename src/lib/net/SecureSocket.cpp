@@ -181,7 +181,17 @@ SecureSocket::doRead()
         do {
             m_inputBuffer.write(buffer, bytesRead);
 
-            if (m_inputBuffer.getSize() > MAX_INPUT_BUFFER_SIZE) {
+            // Stop once the input buffer is large, but never while OpenSSL
+            // still holds decrypted bytes of the last record.  On Windows the
+            // multiplexer waits with WSAEventSelect, whose FD_READ event is
+            // only re-armed by a recv() call.  If we stop here with plaintext
+            // pending, the next SSL_read() is served from that pending data
+            // without touching the socket, FD_READ never fires again even
+            // though the kernel buffer is full, the peer sees a zero window
+            // and the connection stalls until the keepalive alarm kills it.
+            // This happened on every large (>1 MB) clipboard image transfer.
+            if (m_inputBuffer.getSize() > MAX_INPUT_BUFFER_SIZE &&
+                !hasPendingSslData()) {
                 break;
             }
 
@@ -283,6 +293,13 @@ SecureSocket::secureRead(void* buffer, int size, int& read)
     // not have an error code from SSL_get_error(). If this happens, it is
     // itself an error. Let the parent handle the case
     return read;
+}
+
+bool
+SecureSocket::hasPendingSslData()
+{
+    std::lock_guard<std::mutex> ssl_lock{ssl_mutex_};
+    return m_ssl != NULL && m_ssl->m_ssl != NULL && SSL_pending(m_ssl->m_ssl) > 0;
 }
 
 int

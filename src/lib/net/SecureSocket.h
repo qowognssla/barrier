@@ -55,6 +55,7 @@ public:
     void                secureAccept();
     int                    secureRead(void* buffer, int size, int& read);
     int                    secureWrite(const void* buffer, int size, int& wrote);
+    bool                hasPendingSslData();
     EJobResult            doRead() override;
     EJobResult            doWrite() override;
     void                initSsl(bool server);
